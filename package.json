@@ -1,0 +1,26 @@
+{
+  "name": "pulsequeue",
+  "version": "1.0.0",
+  "private": true,
+  "description": "Plataforma SaaS de gerenciamento de filas, processamento assíncrono, webhooks e notificações",
+  "workspaces": [
+    "apps/*",
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "concurrently -n api,worker,web -c blue,magenta,cyan \"npm run dev -w @pulsequeue/api\" \"npm run dev -w @pulsequeue/worker\" \"npm run dev -w @pulsequeue/dashboard\"",
+    "build": "npm run build -w @pulsequeue/shared && npm run build -w @pulsequeue/config && npm run build -w @pulsequeue/database && npm run build -w @pulsequeue/api && npm run build -w @pulsequeue/worker && npm run build -w @pulsequeue/dashboard",
+    "typecheck": "npm run typecheck -w @pulsequeue/shared && npm run typecheck -w @pulsequeue/config && npm run typecheck -w @pulsequeue/database && npm run typecheck -w @pulsequeue/api && npm run typecheck -w @pulsequeue/worker && npm run typecheck -w @pulsequeue/dashboard",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "db:generate": "npm run db:generate -w @pulsequeue/database",
+    "db:migrate": "npm run db:migrate -w @pulsequeue/database",
+    "db:seed": "npm run db:seed -w @pulsequeue/database"
+  },
+  "devDependencies": {
+    "@types/node": "^20.17.16",
+    "concurrently": "^9.1.2",
+    "typescript": "^5.7.3",
+    "vitest": "^2.1.8"
+  }
+}

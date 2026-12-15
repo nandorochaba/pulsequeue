@@ -1,0 +1,17 @@
+FROM node:20-alpine AS builder
+WORKDIR /app
+COPY package.json tsconfig.base.json ./
+COPY packages/shared/package.json packages/shared/
+COPY packages/config/package.json packages/config/
+COPY packages/database/package.json packages/database/
+COPY apps/api/package.json apps/api/
+RUN npm install --workspaces --include-workspace-root=false
+COPY packages/ packages/
+COPY apps/api/ apps/api/
+RUN npm run db:generate -w @pulsequeue/database && npm run build -w @pulsequeue/shared && npm run build -w @pulsequeue/config && npm run build -w @pulsequeue/database && npm run build -w @pulsequeue/api
+
+FROM node:20-alpine
+WORKDIR /app
+COPY --from=builder /app ./
+EXPOSE 3333
+CMD ["node", "apps/api/dist/index.js"]

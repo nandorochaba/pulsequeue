@@ -1,0 +1,136 @@
+import { randomUUID } from "node:crypto";
+import cors from "@fastify/cors";
+import helmet from "@fastify/helmet";
+import rateLimit from "@fastify/rate-limit";
+import swagger from "@fastify/swagger";
+import swaggerUi from "@fastify/swagger-ui";
+import { loadServerEnv, type ServerEnv } from "@pulsequeue/config";
+import { prisma } from "@pulsequeue/database";
+import { createLogger } from "@pulsequeue/shared";
+import Fastify, { type FastifyInstance } from "fastify";
+import { Redis } from "ioredis";
+
+const logger = createLogger("api");
+
+export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<FastifyInstance> {
+  const app = Fastify({
+    logger: false,
+    requestIdHeader: "x-correlation-id",
+    genReqId: (req) => {
+      const incoming = req.headers["x-correlation-id"];
+      return typeof incoming === "string" && incoming.trim().length > 0
+        ? incoming.trim()
+        : randomUUID();
+    },
+  });
+
+  await app.register(helmet, {
+    contentSecurityPolicy: false,
+  });
+
+  await app.register(cors, {
+    origin: env.CORS_ORIGIN.split(",").map((item) => item.trim()),
+    credentials: true,
+  });
+
+  await app.register(rateLimit, {
+    max: 120,
+    timeWindow: "1 minute",
+  });
+
+  await app.register(swagger, {
+    openapi: {
+      info: {
+        title: "PulseQueue API",
+        description: "API REST para gerenciamento de filas, jobs assíncronos, webhooks e notificações.",
+        version: "1.0.0",
+      },
+      tags: [
+        { name: "Health", description: "Monitoramento e prontidão dos serviços" },
+        { name: "Auth", description: "Autenticação e sessões" },
+        { name: "Queues", description: "Gerenciamento de filas BullMQ" },
+        { name: "Jobs", description: "Envio e inspeção de tarefas assíncronas" },
+        { name: "Webhooks", description: "Endpoints e entregas assinadas com HMAC-SHA256" },
+      ],
+    },
+  });
+
+  await app.register(swaggerUi, {
+    routePrefix: "/docs",
+  });
+
+  app.addHook("onRequest", async (request, reply) => {
+    reply.header("x-correlation-id", request.id);
+  });
+
+  app.addHook("onResponse", async (request, reply) => {
+    logger.info("HTTP request completed", {
+      correlationId: request.id,
+      meta: {
+        method: request.method,
+        url: request.url,
+        statusCode: reply.statusCode,
+      },
+    });
+  });
+
+  app.get(
+    "/health",
+    {
+      schema: {
+        tags: ["Health"],
+        summary: "Verifica saúde da API, PostgreSQL e Redis",
+      },
+    },
+    async () => {
+      let postgresStatus: "up" | "down" = "down";
+      let redisStatus: "up" | "down" = "down";
+
+      try {
+        await prisma.$queryRaw`SELECT 1`;
+        postgresStatus = "up";
+      } catch {
+        postgresStatus = "down";
+      }
+
+      const redis = new Redis({
+        host: env.REDIS_HOST,
+        port: env.REDIS_PORT,
+        password: env.REDIS_PASSWORD || undefined,
+        lazyConnect: true,
+        maxRetriesPerRequest: 1,
+        connectTimeout: 1500,
+      });
+
+      try {
+        await redis.connect();
+        const pong = await redis.ping();
+        if (pong === "PONG") {
+          redisStatus = "up";
+        }
+      } catch {
+        redisStatus = "down";
+      } finally {
+        redis.disconnect();
+      }
+
+      return {
+        service: "pulsequeue-api",
+        status: postgresStatus === "up" && redisStatus === "up" ? "ok" : "degraded",
+        timestamp: new Date().toISOString(),
+        dependencies: {
+          postgres: postgresStatus,
+          redis: redisStatus,
+        },
+      };
+    }
+  );
+
+  app.get("/api/v1/info", async () => ({
+    name: "PulseQueue",
+    version: "1.0.0",
+    environment: env.NODE_ENV,
+  }));
+
+  return app;
+}

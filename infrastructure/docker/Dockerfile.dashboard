@@ -1,0 +1,16 @@
+FROM node:20-alpine AS builder
+WORKDIR /app
+ARG VITE_API_URL=http://localhost:3333
+ENV VITE_API_URL=${VITE_API_URL}
+COPY package.json tsconfig.base.json ./
+COPY packages/shared/package.json packages/shared/
+COPY apps/dashboard/package.json apps/dashboard/
+RUN npm install --workspaces --include-workspace-root=false
+COPY packages/shared/ packages/shared/
+COPY apps/dashboard/ apps/dashboard/
+RUN npm run build -w @pulsequeue/shared && npm run build -w @pulsequeue/dashboard
+
+FROM nginx:1.27-alpine
+COPY --from=builder /app/apps/dashboard/dist /usr/share/nginx/html
+EXPOSE 80
+CMD ["nginx", "-g", "daemon off;"]
