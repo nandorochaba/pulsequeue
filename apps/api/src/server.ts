@@ -8,6 +8,7 @@ import { prisma } from "@pulsequeue/database";
 import { createLogger, sanitizeCorrelationId } from "@pulsequeue/shared";
 import Fastify, { type FastifyInstance } from "fastify";
 import { Redis } from "ioredis";
+import { setAuthRedisClient } from "./lib/auth.js";
 import { QueueManager } from "./lib/queue-manager.js";
 import { registerApiKeyRoutes } from "./routes/api-keys.js";
 import { registerAuthRoutes } from "./routes/auth.js";
@@ -126,7 +127,24 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
     });
   });
 
+  let authRedis: Redis | null = null;
+  if (env.NODE_ENV !== "test") {
+    authRedis = new Redis({
+      host: env.REDIS_HOST,
+      port: env.REDIS_PORT,
+      password: env.REDIS_PASSWORD || undefined,
+      maxRetriesPerRequest: 1,
+      enableReadyCheck: true,
+    });
+    authRedis.on("error", () => {});
+    setAuthRedisClient(authRedis);
+  }
+
   app.addHook("onClose", async () => {
+    setAuthRedisClient(null);
+    if (authRedis) {
+      authRedis.disconnect();
+    }
     await queueManager.close();
   });
 

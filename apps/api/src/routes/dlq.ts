@@ -95,8 +95,8 @@ export async function registerDlqRoutes(
         return created;
       });
 
-      await queueManager
-        .enqueue({
+      try {
+        await queueManager.enqueue({
           projectId: ctx.projectId,
           queueSlug: dlqItem.queue.slug,
           jobDbId: newJob.id,
@@ -107,8 +107,22 @@ export async function registerDlqRoutes(
           maxAttempts: dlqItem.queue.maxAttempts,
           initialDelayMs: dlqItem.queue.initialDelayMs,
           correlationId: request.id,
-        })
-        .catch(() => {});
+        });
+      } catch {
+        await prisma.$transaction([
+          prisma.job.update({
+            where: { id: newJob.id },
+            data: { status: "FAILED", errorMessage: "Falha ao enfileirar no Redis durante reprocessamento." },
+          }),
+          prisma.deadLetterJob.update({
+            where: { id: dlqItem.id },
+            data: { reprocessedAt: null },
+          }),
+        ]);
+        return reply.status(503).send({
+          error: "Redis indisponível para enfileirar o reprocessamento. Tente novamente.",
+        });
+      }
 
       await writeAuditLog({
         organizationId: ctx.organizationId,
@@ -158,8 +172,8 @@ export async function registerDlqRoutes(
           where: { id: item.id },
           data: { reprocessedAt: new Date() },
         });
-        await queueManager
-          .enqueue({
+        try {
+          await queueManager.enqueue({
             projectId: ctx.projectId,
             queueSlug: item.queue.slug,
             jobDbId: job.id,
@@ -170,16 +184,27 @@ export async function registerDlqRoutes(
             maxAttempts: item.queue.maxAttempts,
             initialDelayMs: item.queue.initialDelayMs,
             correlationId: request.id,
-          })
-          .catch(() => {});
-        reprocessed += 1;
+          });
+          reprocessed += 1;
+        } catch {
+          await prisma.$transaction([
+            prisma.job.update({
+              where: { id: job.id },
+              data: { status: "FAILED", errorMessage: "Falha ao enfileirar no Redis durante reprocessamento em lote." },
+            }),
+            prisma.deadLetterJob.update({
+              where: { id: item.id },
+              data: { reprocessedAt: null },
+            }),
+          ]);
+        }
       }
 
       return { ok: true, reprocessed };
     }
   );
 
-  app.delete<{ Params: { projectId: string } }>(
+  app.delete<{ Params: { projectId: string }; Querystring: { all?: string } }>(
     "/api/v1/projects/:projectId/dlq",
     { preHandler: [authenticate], schema: { tags: ["Jobs"], summary: "Limpa itens já reprocessados da DLQ" } },
     async (request, reply) => {
@@ -189,8 +214,12 @@ export async function registerDlqRoutes(
       });
       if (!ctx) return;
 
+      const clearAll = request.query.all === "true";
       const deleted = await prisma.deadLetterJob.deleteMany({
-        where: { queue: { projectId: ctx.projectId } },
+        where: {
+          queue: { projectId: ctx.projectId },
+          ...(clearAll ? {} : { reprocessedAt: { not: null } }),
+        },
       });
 
       return { ok: true, deleted: deleted.count };

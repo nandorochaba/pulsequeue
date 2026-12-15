@@ -163,8 +163,13 @@ export async function registerMetricsAndLogsRoutes(
       const logs = await prisma.auditLog.findMany({
         where: {
           projectId: ctx.projectId,
-          ...(request.query.jobId ? { resourceId: request.query.jobId } : {}),
-          ...(request.query.queueId ? { resourceId: request.query.queueId } : {}),
+          ...(request.query.jobId && request.query.queueId
+            ? { resourceId: { in: [request.query.jobId, request.query.queueId] } }
+            : request.query.jobId
+              ? { resourceId: request.query.jobId }
+              : request.query.queueId
+                ? { resourceId: request.query.queueId }
+                : {}),
           ...(request.query.action ? { action: { contains: request.query.action, mode: "insensitive" } } : {}),
           ...(fromDate || toDate
             ? {
@@ -193,11 +198,21 @@ export async function registerMetricsAndLogsRoutes(
       });
       if (!ctx) return;
 
-      reply.raw.writeHead(200, {
+      const allowedOrigins = env.CORS_ORIGIN.split(",").map((item) => item.trim());
+      const reqOrigin = request.headers.origin;
+      const sseHeaders: Record<string, string> = {
         "Content-Type": "text/event-stream",
         "Cache-Control": "no-cache, no-transform",
         Connection: "keep-alive",
-      });
+      };
+      if (typeof reqOrigin === "string" && allowedOrigins.includes(reqOrigin)) {
+        sseHeaders["Access-Control-Allow-Origin"] = reqOrigin;
+        sseHeaders["Access-Control-Allow-Credentials"] = "true";
+        sseHeaders["Vary"] = "Origin";
+      }
+
+      reply.hijack();
+      reply.raw.writeHead(200, sseHeaders);
 
       const sendSnapshot = async () => {
         try {

@@ -470,8 +470,22 @@ export function subscribeProjectStream(
   const token = getStoredToken();
   if (!token) return () => {};
 
-  const controller = new AbortController();
+  let controller = new AbortController();
   let active = true;
+  let retryAttempt = 0;
+  let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
+
+  const scheduleReconnect = () => {
+    if (!active) return;
+    retryAttempt += 1;
+    const delayMs = Math.min(30_000, 3000 * 2 ** (retryAttempt - 1));
+    reconnectTimer = setTimeout(() => {
+      if (active) {
+        controller = new AbortController();
+        void connect();
+      }
+    }, delayMs);
+  };
 
   const connect = async () => {
     try {
@@ -485,9 +499,13 @@ export function subscribeProjectStream(
 
       if (!response.ok || !response.body) {
         onStateChange(false);
+        if (response.status !== 401 && response.status !== 403) {
+          scheduleReconnect();
+        }
         return;
       }
 
+      retryAttempt = 0;
       onStateChange(true);
       const reader = response.body.getReader();
       const decoder = new TextDecoder();
@@ -513,14 +531,19 @@ export function subscribeProjectStream(
           }
         }
       }
+
+      onStateChange(false);
+      scheduleReconnect();
     } catch {
       onStateChange(false);
+      scheduleReconnect();
     }
   };
 
   void connect();
   return () => {
     active = false;
+    if (reconnectTimer) clearTimeout(reconnectTimer);
     controller.abort();
   };
 }

@@ -5,14 +5,18 @@ import {
   hashPassword,
   loginSchema,
   registerSchema,
+  resetPasswordSchema,
   signSessionToken,
   verifyPassword,
+  verifySessionToken,
 } from "@pulsequeue/shared";
 import type { FastifyInstance } from "fastify";
 import {
-  checkLoginAllowed,
+  checkLoginAllowedAsync,
   clearLoginFailures,
+  consumePasswordResetToken,
   createAuthMiddleware,
+  issuePasswordResetToken,
   recordLoginFailure,
   revokeSessionToken,
 } from "../lib/auth.js";
@@ -130,7 +134,7 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
       }
 
       const identityKey = `${request.ip}:${parsed.data.email}`;
-      const attemptState = checkLoginAllowed(identityKey);
+      const attemptState = await checkLoginAllowedAsync(identityKey);
       if (!attemptState.allowed) {
         reply.header("Retry-After", String(attemptState.retryAfterSec ?? 900));
         return reply.status(429).send({
@@ -180,7 +184,9 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
     async (request) => {
       const authHeader = request.headers.authorization;
       if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
-        revokeSessionToken(authHeader.slice(7).trim());
+        const rawToken = authHeader.slice(7).trim();
+        const verified = verifySessionToken(rawToken, env.JWT_SECRET);
+        revokeSessionToken(rawToken, verified?.exp);
       }
       return { ok: true, message: "Sessão encerrada com sucesso." };
     }
@@ -190,7 +196,7 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
     "/api/v1/auth/forgot-password",
     {
       config: { rateLimit: { max: 5, timeWindow: "1 minute" } },
-      schema: { tags: ["Auth"], summary: "Solicita recuperação de senha sem vazar existência de conta" },
+      schema: { tags: ["Auth"], summary: "Solicita recuperação de senha com token de uso único (15 min)" },
     },
     async (request, reply) => {
       const parsed = forgotPasswordSchema.safeParse(request.body);
@@ -198,11 +204,72 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
         return reply.status(400).send({ error: "Informe um e-mail válido." });
       }
 
+      if (env.NODE_ENV !== "test") {
+        const user = await prisma.user.findFirst({
+          where: { email: parsed.data.email, deletedAt: null, isActive: true },
+          select: { id: true },
+        });
+        if (user) {
+          await issuePasswordResetToken(user.id);
+          await writeAuditLog({
+            actorId: user.id,
+            action: "auth.password_reset.requested",
+            resource: "user",
+            resourceId: user.id,
+            correlationId: request.id,
+          });
+        }
+      }
+
       // Resposta constante para evitar enumeração de contas
       return {
         ok: true,
         message: "Se o e-mail estiver cadastrado, as instruções de recuperação serão enviadas.",
       };
+    }
+  );
+
+  app.post(
+    "/api/v1/auth/reset-password",
+    {
+      config: { rateLimit: { max: 5, timeWindow: "1 minute" } },
+      schema: { tags: ["Auth"], summary: "Redefine senha consumindo token de uso único" },
+    },
+    async (request, reply) => {
+      const parsed = resetPasswordSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Dados inválidos." });
+      }
+
+      const userId = await consumePasswordResetToken(parsed.data.token);
+      if (!userId) {
+        return reply.status(400).send({ error: "Token de redefinição inválido ou expirado." });
+      }
+
+      const user = await prisma.user.findFirst({
+        where: { id: userId, deletedAt: null, isActive: true },
+        select: { id: true, email: true },
+      });
+      if (!user) {
+        return reply.status(400).send({ error: "Token de redefinição inválido ou expirado." });
+      }
+
+      await prisma.user.update({
+        where: { id: user.id },
+        data: { passwordHash: hashPassword(parsed.data.newPassword) },
+      });
+
+      clearLoginFailures(`${request.ip}:${user.email}`);
+
+      await writeAuditLog({
+        actorId: user.id,
+        action: "auth.password_reset.completed",
+        resource: "user",
+        resourceId: user.id,
+        correlationId: request.id,
+      });
+
+      return { ok: true, message: "Senha redefinida com sucesso." };
     }
   );
 

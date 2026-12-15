@@ -17,6 +17,8 @@ import {
   clearLoginFailures,
   isSessionTokenRevoked,
   recordLoginFailure,
+  consumePasswordResetToken,
+  issuePasswordResetToken,
   revokeSessionToken,
 } from "../../apps/api/src/lib/auth.js";
 import { deliverWebhook } from "../../apps/worker/src/adapters/webhook-adapter.js";
@@ -220,6 +222,61 @@ describe("Regressão de Segurança — Hardening PulseQueue", () => {
         payload: JSON.stringify({ email: "a@b.com", password: "x".repeat(150_000) }),
       });
       expect(hugeRes.statusCode).toBe(413);
+
+      await app.close();
+    });
+  });
+
+  describe("Auditoria Fase 2 — Fail-fast de JWT_SECRET, Reset de Senha e API Keys em rotas admin", () => {
+    it("rejeita JWT_SECRET padrão ou curto quando NODE_ENV=production", () => {
+      expect(() =>
+        loadServerEnv({ NODE_ENV: "production" })
+      ).toThrow(/JWT_SECRET/);
+
+      expect(() =>
+        loadServerEnv({ NODE_ENV: "production", JWT_SECRET: "curto-demais-12345" })
+      ).toThrow(/JWT_SECRET/);
+
+      const okEnv = loadServerEnv({
+        NODE_ENV: "production",
+        JWT_SECRET: "a".repeat(48),
+        REDIS_URL: "redis://:segredo123@redis.internal:6380",
+        PORT: "10000",
+      });
+      expect(okEnv.API_PORT).toBe(10000);
+      expect(okEnv.REDIS_HOST).toBe("redis.internal");
+      expect(okEnv.REDIS_PORT).toBe(6380);
+      expect(okEnv.REDIS_PASSWORD).toBe("segredo123");
+    });
+
+    it("garante uso único em tokens de recuperação de senha", async () => {
+      const token = await issuePasswordResetToken("11111111-1111-4111-8111-111111111111");
+      expect(token.length).toBeGreaterThanOrEqual(64);
+
+      const first = await consumePasswordResetToken(token);
+      expect(first).toBe("11111111-1111-4111-8111-111111111111");
+
+      // Segunda utilização do mesmo token deve falhar
+      const second = await consumePasswordResetToken(token);
+      expect(second).toBeNull();
+    });
+
+    it("rejeita token inválido ou senha fraca em /api/v1/auth/reset-password", async () => {
+      const app = await buildApiServer(loadServerEnv({ NODE_ENV: "test", REDIS_PORT: "6399" }));
+
+      const weakRes = await app.inject({
+        method: "POST",
+        url: "/api/v1/auth/reset-password",
+        payload: { token: "a".repeat(64), newPassword: "fraca" },
+      });
+      expect(weakRes.statusCode).toBe(400);
+
+      const badTokenRes = await app.inject({
+        method: "POST",
+        url: "/api/v1/auth/reset-password",
+        payload: { token: "b".repeat(64), newPassword: "NovaSenhaForte123" },
+      });
+      expect(badTokenRes.statusCode).toBe(400);
 
       await app.close();
     });

@@ -57,6 +57,18 @@ export const forgotPasswordSchema = z.object({
     .transform((v) => v.toLowerCase()),
 });
 
+export const resetPasswordSchema = z.object({
+  token: z.string().trim().min(32, "Token inválido.").max(256),
+  newPassword: z
+    .string()
+    .min(8, "A senha deve ter pelo menos 8 caracteres.")
+    .max(128)
+    .refine(
+      (v) => /[a-z]/.test(v) && /[A-Z]/.test(v) && /\d/.test(v),
+      "A senha deve conter letras maiúsculas, minúsculas e números."
+    ),
+});
+
 export const createOrganizationSchema = z.object({
   name: z.string().trim().min(2).max(100),
   slug: z

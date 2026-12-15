@@ -160,6 +160,9 @@ export async function registerOrganizationAndProjectRoutes(
     "/api/v1/projects/:projectId",
     { preHandler: [authenticate], schema: { tags: ["Auth"], summary: "Exclusão lógica de projeto" } },
     async (request, reply) => {
+      if (request.auth?.kind !== "user" || !request.auth.userId) {
+        return reply.status(403).send({ error: "Apenas usuários autenticados podem excluir projetos." });
+      }
       const ctx = await assertProjectAccess(request, reply, request.params.projectId, {
         minRole: ["OWNER", "ADMIN"],
       });

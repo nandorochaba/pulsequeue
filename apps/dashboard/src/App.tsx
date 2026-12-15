@@ -19,6 +19,7 @@ import {
 } from "lucide-react";
 import { AuthView } from "./components/AuthView";
 import {
+  ApiError,
   api,
   getStoredToken,
   setStoredToken,
@@ -74,7 +75,9 @@ export default function App() {
     queryKey: ["auth-me"],
     queryFn: () => api.me(),
     enabled: hasToken,
-    retry: false,
+    retry: (failureCount, error) =>
+      !(error instanceof ApiError && error.status === 401) && failureCount < 2,
+    retryDelay: 2000,
   });
 
   const projectsQuery = useQuery({
@@ -118,11 +121,11 @@ export default function App() {
   }, [activeProjectId, hasToken]);
 
   useEffect(() => {
-    if (meQuery.isError) {
+    if (meQuery.isError && meQuery.error instanceof ApiError && meQuery.error.status === 401) {
       setStoredToken(null);
       setHasToken(false);
     }
-  }, [meQuery.isError]);
+  }, [meQuery.isError, meQuery.error]);
 
   const handleLogout = async () => {
     await api.logout().catch(() => {});

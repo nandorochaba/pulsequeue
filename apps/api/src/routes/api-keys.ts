@@ -12,6 +12,9 @@ export async function registerApiKeyRoutes(app: FastifyInstance, env: ServerEnv)
     "/api/v1/projects/:projectId/api-keys",
     { preHandler: [authenticate], schema: { tags: ["Auth"], summary: "Lista API Keys do projeto sem expor segredos" } },
     async (request, reply) => {
+      if (request.auth?.kind !== "user" || !request.auth.userId) {
+        return reply.status(403).send({ error: "Apenas usuários autenticados podem listar API Keys." });
+      }
       const ctx = await assertProjectAccess(request, reply, request.params.projectId, {
         minRole: ["OWNER", "ADMIN", "MEMBER", "VIEWER"],
       });
@@ -100,6 +103,9 @@ export async function registerApiKeyRoutes(app: FastifyInstance, env: ServerEnv)
     "/api/v1/projects/:projectId/api-keys/:keyId/revoke",
     { preHandler: [authenticate], schema: { tags: ["Auth"], summary: "Revoga uma API Key existente" } },
     async (request, reply) => {
+      if (request.auth?.kind !== "user" || !request.auth.userId) {
+        return reply.status(403).send({ error: "Apenas usuários autenticados podem revogar API Keys." });
+      }
       const ctx = await assertProjectAccess(request, reply, request.params.projectId, {
         minRole: ["OWNER", "ADMIN"],
       });
