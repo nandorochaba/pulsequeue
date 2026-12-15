@@ -29,11 +29,11 @@ jobs:
       - name: Gerar Prisma Client
         run: npm run db:generate
 
-      - name: Verificação estática de tipos (TypeScript strict)
-        run: npm run typecheck
-
       - name: Build de produção de todos os workspaces
         run: npm run build
+
+      - name: Verificação estática de tipos (TypeScript strict)
+        run: npm run typecheck
 
       - name: Executar testes unitários, API e regressão de segurança
         run: npm test
