@@ -2,7 +2,16 @@
 
 Plataforma SaaS de gerenciamento de filas, processamento assíncrono, Dead Letter Queue, webhooks assinados com HMAC-SHA256, notificações assíncronas e observabilidade operacional em tempo real.
 
-![PulseQueue — Visão Geral do Dashboard](docs/assets/dashboard-overview.png)
+[![Security & CI](https://github.com/nandorochaba/PulseQueue/actions/workflows/security.yml/badge.svg)](https://github.com/nandorochaba/PulseQueue/actions/workflows/security.yml)
+[![Demo Online](https://img.shields.io/badge/demo-Vercel-000000?logo=vercel&logoColor=white)](https://pulsequeue-sigma.vercel.app)
+[![Node.js](https://img.shields.io/badge/Node.js-20%2B-339933?logo=nodedotjs&logoColor=white)](https://nodejs.org)
+[![TypeScript](https://img.shields.io/badge/TypeScript-strict-3178C6?logo=typescript&logoColor=white)](https://www.typescriptlang.org)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
+
+> **Demo online (Dashboard)**: [pulsequeue-sigma.vercel.app](https://pulsequeue-sigma.vercel.app)  
+> O frontend SPA está publicado na Vercel; a stack completa (PostgreSQL, Redis, API Fastify e Worker BullMQ) pode ser executada localmente via Docker Compose ou provisionada na nuvem com [`render.yaml`](render.yaml).
+
+![PulseQueue — Visão Geral do Dashboard](docs/assets/dashboard-overview.webp)
 
 ## Apresentação do Sistema
 
@@ -10,17 +19,57 @@ O **PulseQueue** foi projetado para cenários reais de mensageria e automação 
 
 ### Módulos da Interface (Filas, Jobs, Detalhes do Job, Webhooks e DLQ)
 
-![PulseQueue — Módulos Operacionais](docs/assets/dashboard-modules.png)
+![PulseQueue — Módulos Operacionais](docs/assets/dashboard-modules.webp)
 
-### Principais capacidades
+## Arquitetura
+
+```mermaid
+flowchart LR
+    Client["Clientes API / Dashboard React"] -->|REST + SSE| API["API Fastify (Auth, RBAC, Zod)"]
+    API -->|Transações e Idempotência| PG[("PostgreSQL 16 + Prisma")]
+    API -->|Enfileiramento| Redis[("Redis + BullMQ")]
+    Redis -->|Consumo concorrente| Worker["Worker Assíncrono"]
+    Worker -->|Status, Logs e Métricas| PG
+    Worker -->|Falhas esgotadas| DLQ["Dead Letter Queue"]
+    Worker -->|HMAC-SHA256 + Anti-SSRF| WH["Webhooks Externos"]
+    Worker -->|SMTP / HTTP| Notif["Notificações"]
+```
+
+## Decisões de Engenharia e Segurança
+
+- **Separação de responsabilidades (Redis vs. PostgreSQL)**: o Redis/BullMQ atua como broker de baixa latência para agendamento, concorrência e retry, enquanto o PostgreSQL é a fonte da verdade para histórico, auditoria e estado persistente dos jobs.
+- **Idempotência resistente a corrida**: requisições concorrentes com a mesma chave são arbitradas no PostgreSQL por meio da restrição `UNIQUE (project_id, scope, key)` dentro de transação, evitando execução duplicada.
+- **Webhooks seguros contra replay e SSRF**: entregas assinadas com HMAC-SHA256 + timestamp (`timingSafeEqual`), validação DNS prévia contra IPs privados/loopback/metadata em nuvem, bloqueio de redirecionamentos (`redirect: "manual"`) e leitura limitada de resposta.
+- **Hardening auditado e testado**: 9 vulnerabilidades classificadas em CVSS 4.0 identificadas e corrigidas em código (isolamento multi-tenant, proteção contra prototype pollution, lockout anti-força-bruta, redação de segredos em logs, containers non-root e rede interna no Docker), cobertas por **49 testes automatizados** (incluindo 27 de regressão de segurança) e pipeline CI com Gitleaks.
+
+## Exemplo rápido via API
+
+Enfileirando um job com autenticação por API Key e chave de idempotência:
+
+```bash
+curl -X POST http://localhost:3333/api/v1/projects/<PROJECT_ID>/jobs \
+  -H "Content-Type: application/json" \
+  -H "x-api-key: <SUA_API_KEY>" \
+  -H "Idempotency-Key: order-98421-confirmation" \
+  -d '{
+    "queueId": "<QUEUE_ID>",
+    "name": "order.confirmed",
+    "priority": 2,
+    "payload": {
+      "orderId": "98421",
+      "customerEmail": "cliente@exemplo.com.br"
+    }
+  }'
+```
+
+## Principais capacidades
 
 - **Motor de filas (BullMQ + Redis)**: concorrência configurável por fila, prioridades, agendamento (`delayMs`), pausa/retomada e limpeza.
 - **Retry com backoff exponencial**: tentativas máximas, intervalo inicial, multiplicador e limite máximo por fila.
 - **Dead Letter Queue (DLQ)**: encaminhamento automático após esgotar tentativas, preservando payload e histórico de erros, com reprocessamento individual ou em lote.
-- **Idempotência transacional**: chaves protegidas contra concorrência via `UNIQUE (project_id, scope, key)` no PostgreSQL.
-- **Webhooks com HMAC-SHA256 e proteção anti-SSRF**: assinatura com timestamp, janela anti-replay (`timingSafeEqual`), validação DNS prévia contra IPs privados/metadata, bloqueio de redirecionamentos, controle de timeout, histórico de entregas HTTP e rotação de segredos.
+- **Webhooks com HMAC-SHA256**: histórico de entregas HTTP, controle de timeout, proteção anti-SSRF e rotação de segredos por endpoint.
 - **Notificações assíncronas**: arquitetura extensível com adaptador SMTP para e-mail e adaptador HTTP/Webhook/WhatsApp.
-- **Segurança e isolamento multi-tenant**: autenticação JWT (`scrypt`), lockout anti-força-bruta, API Keys com prefixo e hash SHA-256, escopos granulares, rate limiting, Helmet CSP, validação Zod contra prototype pollution e 49 testes automatizados (incluindo 27 de regressão de segurança).
+- **Segurança multi-tenant**: autenticação JWT (`scrypt`), lockout anti-força-bruta, API Keys com prefixo e hash SHA-256, escopos granulares, rate limiting, Helmet CSP e validação Zod estrita.
 - **Dashboard SaaS com 10 módulos**: Visão geral, Filas, Jobs, Webhooks, Dead Letter Queue, Logs, Métricas (p50/p95/p99), API Keys, Projetos e Configurações.
 
 ## Stack tecnológica
@@ -45,7 +94,7 @@ pulsequeue/
 ├── infrastructure/
 │   └── docker/       # Dockerfiles multi-stage non-root e Nginx CSP
 ├── docs/
-│   ├── assets/       # Capturas da interface
+│   ├── assets/       # Capturas da interface otimizadas em WebP
 │   └── security/     # Auditoria AppSec, Threat Model, Vulnerabilidades e Checklist
 ├── tests/            # Suítes de regressão de segurança e integração PostgreSQL + Redis
 ├── docker-compose.yml
@@ -124,3 +173,8 @@ RUN_INTEGRATION_TESTS=true npm test
 - [Webhooks e assinatura HMAC-SHA256](docs/webhooks-hmac.md)
 - [Auditoria de Segurança (AppSec & Hardening)](docs/security/SECURITY_AUDIT.md)
 - [Política de Segurança](SECURITY.md)
+
+## Licença e Autor
+
+Distribuído sob a licença [MIT](LICENSE).  
+Desenvolvido por **Nando Rocha** — [GitHub](https://github.com/nandorochaba).
