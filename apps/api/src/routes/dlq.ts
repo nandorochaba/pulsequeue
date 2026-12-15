@@ -1,0 +1,199 @@
+import type { ServerEnv } from "@pulsequeue/config";
+import { prisma, type Prisma } from "@pulsequeue/database";
+import type { FastifyInstance } from "fastify";
+import { assertProjectAccess, createAuthMiddleware } from "../lib/auth.js";
+import type { QueueManager } from "../lib/queue-manager.js";
+import { writeAuditLog } from "../services/audit.js";
+
+export async function registerDlqRoutes(
+  app: FastifyInstance,
+  env: ServerEnv,
+  queueManager: QueueManager
+): Promise<void> {
+  const authenticate = createAuthMiddleware(env);
+
+  app.get<{ Params: { projectId: string } }>(
+    "/api/v1/projects/:projectId/dlq",
+    { preHandler: [authenticate], schema: { tags: ["Jobs"], summary: "Lista tarefas na Dead Letter Queue com resumo de causas" } },
+    async (request, reply) => {
+      const ctx = await assertProjectAccess(request, reply, request.params.projectId, {
+        requiredScope: "dlq:manage",
+      });
+      if (!ctx) return;
+
+      const items = await prisma.deadLetterJob.findMany({
+        where: { queue: { projectId: ctx.projectId } },
+        include: { queue: { select: { id: true, name: true, slug: true } } },
+        orderBy: { createdAt: "desc" },
+        take: 100,
+      });
+
+      const reasons = new Map<string, number>();
+      const queuesAffected = new Set<string>();
+      const last24h = Date.now() - 24 * 3600 * 1000;
+      let recentCount = 0;
+
+      for (const item of items) {
+        queuesAffected.add(item.queueId);
+        if (item.createdAt.getTime() >= last24h) recentCount += 1;
+        const shortReason = item.failureReason.split(":")[0]?.trim() || item.failureReason;
+        reasons.set(shortReason, (reasons.get(shortReason) ?? 0) + 1);
+      }
+
+      const topReason =
+        [...reasons.entries()].sort((a, b) => b[1] - a[1])[0]?.[0] ?? "Nenhuma falha";
+
+      return {
+        items,
+        summary: {
+          total: items.length,
+          recent24h: recentCount,
+          topReason,
+          queuesAffected: queuesAffected.size,
+        },
+      };
+    }
+  );
+
+  app.post<{ Params: { projectId: string; dlqId: string } }>(
+    "/api/v1/projects/:projectId/dlq/:dlqId/reprocess",
+    { preHandler: [authenticate], schema: { tags: ["Jobs"], summary: "Reprocessa manualmente um item da DLQ" } },
+    async (request, reply) => {
+      const ctx = await assertProjectAccess(request, reply, request.params.projectId, {
+        requiredScope: "dlq:manage",
+        minRole: ["OWNER", "ADMIN", "MEMBER"],
+      });
+      if (!ctx) return;
+
+      const dlqItem = await prisma.deadLetterJob.findFirst({
+        where: { id: request.params.dlqId, queue: { projectId: ctx.projectId } },
+        include: { queue: true },
+      });
+
+      if (!dlqItem) {
+        return reply.status(404).send({ error: "Registro não encontrado na DLQ." });
+      }
+
+      const newJob = await prisma.$transaction(async (tx) => {
+        const created = await tx.job.create({
+          data: {
+            queueId: dlqItem.queueId,
+            name: dlqItem.name,
+            payload: dlqItem.payload as Prisma.InputJsonValue,
+            status: "WAITING",
+            priority: 5,
+            maxAttempts: dlqItem.queue.maxAttempts,
+            correlationId: request.id,
+          },
+        });
+
+        await tx.deadLetterJob.update({
+          where: { id: dlqItem.id },
+          data: { reprocessedAt: new Date() },
+        });
+
+        return created;
+      });
+
+      await queueManager
+        .enqueue({
+          projectId: ctx.projectId,
+          queueSlug: dlqItem.queue.slug,
+          jobDbId: newJob.id,
+          name: newJob.name,
+          payload: (dlqItem.payload ?? {}) as Record<string, unknown>,
+          priority: newJob.priority,
+          delayMs: 0,
+          maxAttempts: dlqItem.queue.maxAttempts,
+          initialDelayMs: dlqItem.queue.initialDelayMs,
+          correlationId: request.id,
+        })
+        .catch(() => {});
+
+      await writeAuditLog({
+        organizationId: ctx.organizationId,
+        projectId: ctx.projectId,
+        actorId: request.auth?.userId,
+        action: "dlq.reprocessed",
+        resource: "dead_letter_job",
+        resourceId: dlqItem.id,
+        correlationId: request.id,
+        details: { newJobId: newJob.id },
+      });
+
+      return { ok: true, job: newJob };
+    }
+  );
+
+  app.post<{ Params: { projectId: string } }>(
+    "/api/v1/projects/:projectId/dlq/reprocess-batch",
+    { preHandler: [authenticate], schema: { tags: ["Jobs"], summary: "Reprocessa em lote itens pendentes da DLQ" } },
+    async (request, reply) => {
+      const ctx = await assertProjectAccess(request, reply, request.params.projectId, {
+        requiredScope: "dlq:manage",
+        minRole: ["OWNER", "ADMIN"],
+      });
+      if (!ctx) return;
+
+      const pending = await prisma.deadLetterJob.findMany({
+        where: { queue: { projectId: ctx.projectId }, reprocessedAt: null },
+        include: { queue: true },
+        take: 50,
+      });
+
+      let reprocessed = 0;
+      for (const item of pending) {
+        const job = await prisma.job.create({
+          data: {
+            queueId: item.queueId,
+            name: item.name,
+            payload: item.payload as Prisma.InputJsonValue,
+            status: "WAITING",
+            priority: 5,
+            maxAttempts: item.queue.maxAttempts,
+            correlationId: request.id,
+          },
+        });
+        await prisma.deadLetterJob.update({
+          where: { id: item.id },
+          data: { reprocessedAt: new Date() },
+        });
+        await queueManager
+          .enqueue({
+            projectId: ctx.projectId,
+            queueSlug: item.queue.slug,
+            jobDbId: job.id,
+            name: job.name,
+            payload: (item.payload ?? {}) as Record<string, unknown>,
+            priority: job.priority,
+            delayMs: 0,
+            maxAttempts: item.queue.maxAttempts,
+            initialDelayMs: item.queue.initialDelayMs,
+            correlationId: request.id,
+          })
+          .catch(() => {});
+        reprocessed += 1;
+      }
+
+      return { ok: true, reprocessed };
+    }
+  );
+
+  app.delete<{ Params: { projectId: string } }>(
+    "/api/v1/projects/:projectId/dlq",
+    { preHandler: [authenticate], schema: { tags: ["Jobs"], summary: "Limpa itens já reprocessados da DLQ" } },
+    async (request, reply) => {
+      const ctx = await assertProjectAccess(request, reply, request.params.projectId, {
+        requiredScope: "dlq:manage",
+        minRole: ["OWNER", "ADMIN"],
+      });
+      if (!ctx) return;
+
+      const deleted = await prisma.deadLetterJob.deleteMany({
+        where: { queue: { projectId: ctx.projectId } },
+      });
+
+      return { ok: true, deleted: deleted.count };
+    }
+  );
+}

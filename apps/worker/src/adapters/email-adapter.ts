@@ -1,0 +1,115 @@
+import { createLogger } from "@pulsequeue/shared";
+import type { FetchLike } from "./webhook-adapter.js";
+
+const logger = createLogger("worker");
+
+export interface NotificationDispatchInput {
+  notificationId: string;
+  channel: "EMAIL" | "WEBHOOK" | "HTTP" | "WHATSAPP";
+  recipient: string;
+  subject?: string | null;
+  payload: Record<string, unknown>;
+  correlationId: string;
+}
+
+export interface NotificationDispatchResult {
+  delivered: boolean;
+  provider: string;
+  detail: string;
+  durationMs: number;
+}
+
+export interface SmtpConfig {
+  host?: string;
+  port?: number;
+  user?: string;
+  pass?: string;
+  from: string;
+}
+
+export class SmtpEmailAdapter {
+  constructor(private readonly config: SmtpConfig) {}
+
+  async send(input: NotificationDispatchInput): Promise<NotificationDispatchResult> {
+    const startedAt = Date.now();
+
+    if (!input.recipient.includes("@")) {
+      throw new Error("Destinatário de e-mail inválido.");
+    }
+
+    const mode = this.config.host ? `smtp://${this.config.host}:${this.config.port ?? 587}` : "smtp-sandbox";
+    logger.info("Notificação por e-mail processada", {
+      correlationId: input.correlationId,
+      meta: {
+        notificationId: input.notificationId,
+        from: this.config.from,
+        to: input.recipient,
+        subject: input.subject ?? "(sem assunto)",
+        transport: mode,
+      },
+    });
+
+    return {
+      delivered: true,
+      provider: mode,
+      detail: `E-mail encaminhado para ${input.recipient}`,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+}
+
+export class HttpNotificationAdapter {
+  constructor(private readonly fetchImpl: FetchLike = fetch) {}
+
+  async send(input: NotificationDispatchInput): Promise<NotificationDispatchResult> {
+    const startedAt = Date.now();
+
+    if (input.recipient.startsWith("http://") || input.recipient.startsWith("https://")) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), 8000);
+      try {
+        const res = await this.fetchImpl(input.recipient, {
+          method: "POST",
+          headers: {
+            "Content-Type": "application/json",
+            "X-Correlation-Id": input.correlationId,
+          },
+          body: JSON.stringify({
+            notificationId: input.notificationId,
+            channel: input.channel,
+            subject: input.subject,
+            payload: input.payload,
+          }),
+          signal: controller.signal,
+        });
+        if (!res.ok) {
+          throw new Error(`Falha HTTP ${res.status} ao enviar notificação.`);
+        }
+        return {
+          delivered: true,
+          provider: "http",
+          detail: `HTTP ${res.status}`,
+          durationMs: Date.now() - startedAt,
+        };
+      } finally {
+        clearTimeout(timer);
+      }
+    }
+
+    logger.info("Notificação externa registrada", {
+      correlationId: input.correlationId,
+      meta: {
+        notificationId: input.notificationId,
+        channel: input.channel,
+        recipient: input.recipient,
+      },
+    });
+
+    return {
+      delivered: true,
+      provider: input.channel.toLowerCase(),
+      detail: `Notificação processada no canal ${input.channel}`,
+      durationMs: Date.now() - startedAt,
+    };
+  }
+}

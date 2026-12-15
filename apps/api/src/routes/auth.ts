@@ -1,0 +1,223 @@
+import type { ServerEnv } from "@pulsequeue/config";
+import { prisma } from "@pulsequeue/database";
+import {
+  forgotPasswordSchema,
+  hashPassword,
+  loginSchema,
+  registerSchema,
+  signSessionToken,
+  verifyPassword,
+} from "@pulsequeue/shared";
+import type { FastifyInstance } from "fastify";
+import { createAuthMiddleware, revokeSessionToken } from "../lib/auth.js";
+import { writeAuditLog } from "../services/audit.js";
+
+function slugify(value: string): string {
+  return value
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/[^a-z0-9]+/g, "-")
+    .replace(/^-|-$/g, "")
+    .slice(0, 48);
+}
+
+export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): Promise<void> {
+  const authenticate = createAuthMiddleware(env);
+
+  app.post(
+    "/api/v1/auth/register",
+    { schema: { tags: ["Auth"], summary: "Cria conta de usuário e organização inicial" } },
+    async (request, reply) => {
+      const parsed = registerSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Dados inválidos." });
+      }
+
+      const existing = await prisma.user.findUnique({ where: { email: parsed.data.email } });
+      if (existing) {
+        return reply.status(409).send({ error: "E-mail já cadastrado." });
+      }
+
+      const orgName = parsed.data.organizationName ?? `${parsed.data.name} Workspace`;
+      const orgSlug = `${slugify(orgName) || "workspace"}-${Date.now().toString(36)}`;
+      const passwordHash = hashPassword(parsed.data.password);
+
+      const created = await prisma.$transaction(async (tx) => {
+        const user = await tx.user.create({
+          data: {
+            name: parsed.data.name,
+            email: parsed.data.email,
+            passwordHash,
+          },
+        });
+
+        const org = await tx.organization.create({
+          data: {
+            name: orgName,
+            slug: orgSlug,
+            members: {
+              create: {
+                userId: user.id,
+                role: "OWNER",
+              },
+            },
+            projects: {
+              create: {
+                name: "Projeto Principal",
+                slug: "principal",
+                description: "Projeto inicial criado automaticamente",
+              },
+            },
+          },
+          include: { projects: true },
+        });
+
+        return { user, org };
+      });
+
+      const token = signSessionToken(
+        { sub: created.user.id, email: created.user.email, name: created.user.name },
+        env.JWT_SECRET,
+        env.SESSION_TTL_HOURS
+      );
+
+      await writeAuditLog({
+        organizationId: created.org.id,
+        actorId: created.user.id,
+        action: "auth.register",
+        resource: "user",
+        resourceId: created.user.id,
+        correlationId: request.id,
+      });
+
+      return reply.status(201).send({
+        token,
+        user: {
+          id: created.user.id,
+          name: created.user.name,
+          email: created.user.email,
+        },
+        organization: {
+          id: created.org.id,
+          name: created.org.name,
+          slug: created.org.slug,
+        },
+        defaultProjectId: created.org.projects[0]?.id ?? null,
+      });
+    }
+  );
+
+  app.post(
+    "/api/v1/auth/login",
+    { schema: { tags: ["Auth"], summary: "Autentica usuário e retorna token de sessão" } },
+    async (request, reply) => {
+      const parsed = loginSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Credenciais inválidas." });
+      }
+
+      const user = await prisma.user.findFirst({
+        where: { email: parsed.data.email, deletedAt: null, isActive: true },
+      });
+
+      if (!user || !verifyPassword(parsed.data.password, user.passwordHash)) {
+        return reply.status(401).send({ error: "E-mail ou senha inválidos." });
+      }
+
+      const token = signSessionToken(
+        { sub: user.id, email: user.email, name: user.name },
+        env.JWT_SECRET,
+        env.SESSION_TTL_HOURS
+      );
+
+      await writeAuditLog({
+        actorId: user.id,
+        action: "auth.login",
+        resource: "user",
+        resourceId: user.id,
+        correlationId: request.id,
+      });
+
+      return {
+        token,
+        user: {
+          id: user.id,
+          name: user.name,
+          email: user.email,
+        },
+      };
+    }
+  );
+
+  app.post(
+    "/api/v1/auth/logout",
+    { preHandler: [authenticate], schema: { tags: ["Auth"], summary: "Revoga o token de sessão atual" } },
+    async (request) => {
+      const authHeader = request.headers.authorization;
+      if (typeof authHeader === "string" && authHeader.startsWith("Bearer ")) {
+        revokeSessionToken(authHeader.slice(7).trim());
+      }
+      return { ok: true, message: "Sessão encerrada com sucesso." };
+    }
+  );
+
+  app.post(
+    "/api/v1/auth/forgot-password",
+    { schema: { tags: ["Auth"], summary: "Solicita recuperação de senha sem vazar existência de conta" } },
+    async (request, reply) => {
+      const parsed = forgotPasswordSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({ error: "Informe um e-mail válido." });
+      }
+
+      // Resposta constante para evitar enumeração de contas
+      return {
+        ok: true,
+        message: "Se o e-mail estiver cadastrado, as instruções de recuperação serão enviadas.",
+      };
+    }
+  );
+
+  app.get(
+    "/api/v1/auth/me",
+    { preHandler: [authenticate], schema: { tags: ["Auth"], summary: "Retorna perfil autenticado e organizações" } },
+    async (request, reply) => {
+      if (request.auth?.kind !== "user" || !request.auth.userId) {
+        return reply.status(403).send({ error: "Endpoint disponível apenas para sessão de usuário." });
+      }
+
+      const user = await prisma.user.findUnique({
+        where: { id: request.auth.userId },
+        select: {
+          id: true,
+          name: true,
+          email: true,
+          memberships: {
+            select: {
+              role: true,
+              organization: {
+                select: {
+                  id: true,
+                  name: true,
+                  slug: true,
+                  projects: {
+                    where: { deletedAt: null },
+                    select: { id: true, name: true, slug: true, description: true, isDemo: true },
+                    orderBy: { createdAt: "asc" },
+                  },
+                },
+              },
+            },
+          },
+        },
+      });
+
+      if (!user) {
+        return reply.status(404).send({ error: "Usuário não encontrado." });
+      }
+
+      return { user };
+    }
+  );
+}

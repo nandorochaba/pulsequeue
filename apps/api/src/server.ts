@@ -9,6 +9,16 @@ import { prisma } from "@pulsequeue/database";
 import { createLogger } from "@pulsequeue/shared";
 import Fastify, { type FastifyInstance } from "fastify";
 import { Redis } from "ioredis";
+import { QueueManager } from "./lib/queue-manager.js";
+import { registerApiKeyRoutes } from "./routes/api-keys.js";
+import { registerAuthRoutes } from "./routes/auth.js";
+import { registerDlqRoutes } from "./routes/dlq.js";
+import { registerJobRoutes } from "./routes/jobs.js";
+import { registerMetricsAndLogsRoutes } from "./routes/metrics.js";
+import { registerNotificationRoutes } from "./routes/notifications.js";
+import { registerOrganizationAndProjectRoutes } from "./routes/organizations.js";
+import { registerQueueRoutes } from "./routes/queues.js";
+import { registerWebhookRoutes } from "./routes/webhooks.js";
 
 const logger = createLogger("api");
 
@@ -23,6 +33,8 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
         : randomUUID();
     },
   });
+
+  const queueManager = new QueueManager(env);
 
   await app.register(helmet, {
     contentSecurityPolicy: false,
@@ -42,15 +54,16 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
     openapi: {
       info: {
         title: "PulseQueue API",
-        description: "API REST para gerenciamento de filas, jobs assíncronos, webhooks e notificações.",
+        description:
+          "API REST para gerenciamento de filas BullMQ, processamento assíncrono, DLQ, idempotência, webhooks HMAC-SHA256 e notificações.",
         version: "1.0.0",
       },
       tags: [
-        { name: "Health", description: "Monitoramento e prontidão dos serviços" },
-        { name: "Auth", description: "Autenticação e sessões" },
+        { name: "Health", description: "Monitoramento, métricas e SSE" },
+        { name: "Auth", description: "Autenticação, organizações, projetos e API Keys" },
         { name: "Queues", description: "Gerenciamento de filas BullMQ" },
-        { name: "Jobs", description: "Envio e inspeção de tarefas assíncronas" },
-        { name: "Webhooks", description: "Endpoints e entregas assinadas com HMAC-SHA256" },
+        { name: "Jobs", description: "Enfileiramento, inspeção, DLQ e notificações" },
+        { name: "Webhooks", description: "Endpoints, eventos e entregas assinadas com HMAC-SHA256" },
       ],
     },
   });
@@ -72,6 +85,10 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
         statusCode: reply.statusCode,
       },
     });
+  });
+
+  app.addHook("onClose", async () => {
+    await queueManager.close();
   });
 
   app.get(
@@ -131,6 +148,16 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
     version: "1.0.0",
     environment: env.NODE_ENV,
   }));
+
+  await registerAuthRoutes(app, env);
+  await registerOrganizationAndProjectRoutes(app, env);
+  await registerApiKeyRoutes(app, env);
+  await registerQueueRoutes(app, env, queueManager);
+  await registerJobRoutes(app, env, queueManager);
+  await registerDlqRoutes(app, env, queueManager);
+  await registerWebhookRoutes(app, env, queueManager);
+  await registerNotificationRoutes(app, env, queueManager);
+  await registerMetricsAndLogsRoutes(app, env);
 
   return app;
 }
