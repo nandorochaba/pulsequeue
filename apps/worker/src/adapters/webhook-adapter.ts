@@ -42,7 +42,7 @@ export async function deliverWebhook(
   const signed = signWebhookPayload(bodyString, req.secret);
   const headersSent = {
     "X-PulseQueue-Timestamp": String(signed.timestamp),
-    "X-PulseQueue-Signature": signed.signature,
+    "X-PulseQueue-Signature": signed.headerValue,
     "X-PulseQueue-Event": req.eventType,
     "X-PulseQueue-Delivery-Id": req.deliveryId,
     "X-Correlation-Id": req.correlationId,

@@ -187,7 +187,7 @@ export interface AuditLogItem {
   resource: string;
   resourceId?: string | null;
   correlationId: string;
-  metadata?: Record<string, unknown> | null;
+  details?: Record<string, unknown> | null;
   createdAt: string;
 }
 

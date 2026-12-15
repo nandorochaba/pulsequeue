@@ -102,7 +102,7 @@ export function LogsPage({ projectId }: { projectId: string }) {
                       {log.correlationId.slice(0, 14)}
                     </td>
                     <td className="px-4 py-3 font-mono text-slate-600 max-w-md truncate">
-                      {log.metadata ? JSON.stringify(log.metadata) : "{}"}
+                      {log.details ? JSON.stringify(log.details) : "{}"}
                     </td>
                     <td className="px-4 py-3 text-right text-slate-500">
                       {formatRelativeTime(log.createdAt)}
