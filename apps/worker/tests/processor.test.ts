@@ -137,6 +137,7 @@ describe("Worker — Motor de processamento, retries, DLQ e adaptadores", () => 
     let capturedBody = "";
     let capturedHeaders: Record<string, string> = {};
 
+    const safeDns = vi.fn(async () => [{ address: "93.184.216.34", family: 4 }]);
     const mockFetch = vi.fn(async (_url: string, init?: RequestInit) => {
       capturedBody = String(init?.body ?? "");
       capturedHeaders = (init?.headers ?? {}) as Record<string, string>;
@@ -153,7 +154,8 @@ describe("Worker — Motor de processamento, retries, DLQ e adaptadores", () => 
         payload: { orderId: "ord_99" },
         timeoutMs: 3000,
       },
-      mockFetch
+      mockFetch,
+      safeDns
     );
 
     expect(result.ok).toBe(true);
@@ -178,7 +180,8 @@ describe("Worker — Motor de processamento, retries, DLQ e adaptadores", () => 
         payload: {},
         timeoutMs: 3000,
       },
-      failFetch
+      failFetch,
+      safeDns
     );
     expect(failResult.ok).toBe(false);
     expect(failResult.httpStatus).toBe(500);

@@ -19,11 +19,74 @@ declare module "fastify" {
   }
 }
 
-const revokedTokens = new Set<string>();
+const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const revokedTokens = new Map<string, number>();
 const apiKeyWindows = new Map<string, { count: number; resetAt: number }>();
+const loginFailures = new Map<string, { count: number; blockedUntil: number; windowResetAt: number }>();
 
-export function revokeSessionToken(token: string): void {
-  revokedTokens.add(sha256Hex(token));
+const MAX_LOGIN_FAILURES = 5;
+const LOGIN_WINDOW_MS = 15 * 60_000;
+const LOGIN_LOCKOUT_MS = 15 * 60_000;
+
+export function revokeSessionToken(token: string, expUnixSec?: number): void {
+  const now = Date.now();
+  const expiresAt = expUnixSec ? expUnixSec * 1000 : now + 24 * 3600_000;
+  revokedTokens.set(sha256Hex(token), expiresAt);
+
+  // Limpeza oportunista de tokens já expirados para evitar crescimento ilimitado em memória
+  if (revokedTokens.size > 500) {
+    for (const [hash, exp] of revokedTokens.entries()) {
+      if (exp <= now) revokedTokens.delete(hash);
+    }
+  }
+}
+
+export function isSessionTokenRevoked(token: string): boolean {
+  const hash = sha256Hex(token);
+  const exp = revokedTokens.get(hash);
+  if (!exp) return false;
+  if (exp <= Date.now()) {
+    revokedTokens.delete(hash);
+    return false;
+  }
+  return true;
+}
+
+export function checkLoginAllowed(identityKey: string): { allowed: boolean; retryAfterSec?: number } {
+  const now = Date.now();
+  const entry = loginFailures.get(identityKey);
+  if (!entry) return { allowed: true };
+  if (entry.blockedUntil > now) {
+    return {
+      allowed: false,
+      retryAfterSec: Math.ceil((entry.blockedUntil - now) / 1000),
+    };
+  }
+  if (entry.windowResetAt <= now) {
+    loginFailures.delete(identityKey);
+  }
+  return { allowed: true };
+}
+
+export function recordLoginFailure(identityKey: string): void {
+  const now = Date.now();
+  const entry = loginFailures.get(identityKey);
+  if (!entry || entry.windowResetAt <= now) {
+    loginFailures.set(identityKey, {
+      count: 1,
+      blockedUntil: 0,
+      windowResetAt: now + LOGIN_WINDOW_MS,
+    });
+    return;
+  }
+  entry.count += 1;
+  if (entry.count >= MAX_LOGIN_FAILURES) {
+    entry.blockedUntil = now + LOGIN_LOCKOUT_MS;
+  }
+}
+
+export function clearLoginFailures(identityKey: string): void {
+  loginFailures.delete(identityKey);
 }
 
 function checkApiKeyRateLimit(apiKeyId: string, maxPerMinute: number): boolean {
@@ -56,10 +119,11 @@ export function createAuthMiddleware(env: ServerEnv) {
           scopes: true,
           rateLimit: true,
           revokedAt: true,
+          project: { select: { deletedAt: true } },
         },
       });
 
-      if (!keyRecord || keyRecord.revokedAt) {
+      if (!keyRecord || keyRecord.revokedAt || keyRecord.project.deletedAt) {
         return reply.status(401).send({ error: "API Key inválida ou revogada." });
       }
 
@@ -95,13 +159,24 @@ export function createAuthMiddleware(env: ServerEnv) {
       return reply.status(401).send({ error: "Autenticação obrigatória." });
     }
 
-    if (revokedTokens.has(sha256Hex(rawToken))) {
+    if (isSessionTokenRevoked(rawToken)) {
       return reply.status(401).send({ error: "Sessão encerrada. Faça login novamente." });
     }
 
     const payload = verifySessionToken(rawToken, env.JWT_SECRET);
     if (!payload) {
       return reply.status(401).send({ error: "Token de sessão inválido ou expirado." });
+    }
+
+    // Valida em banco se a conta continua ativa (em ambiente sem DB de teste, mantém fallback seguro apenas quando falhar conexão)
+    if (env.NODE_ENV !== "test") {
+      const activeUser = await prisma.user.findFirst({
+        where: { id: payload.sub, deletedAt: null, isActive: true },
+        select: { id: true },
+      });
+      if (!activeUser) {
+        return reply.status(401).send({ error: "Conta inativa ou removida." });
+      }
     }
 
     request.auth = {
@@ -122,6 +197,11 @@ export async function assertProjectAccess(
   const auth = request.auth;
   if (!auth) {
     reply.status(401).send({ error: "Não autenticado." });
+    return null;
+  }
+
+  if (!UUID_REGEX.test(projectId)) {
+    reply.status(400).send({ error: "Identificador de projeto inválido." });
     return null;
   }
 

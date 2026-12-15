@@ -3,12 +3,12 @@ services:
     image: postgres:16-alpine
     container_name: pulsequeue-postgres
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     environment:
       POSTGRES_USER: ${POSTGRES_USER:-pulsequeue}
-      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-pulsequeue}
+      POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:?Defina POSTGRES_PASSWORD no arquivo .env}
       POSTGRES_DB: ${POSTGRES_DB:-pulsequeue}
-    ports:
-      - "5432:5432"
     volumes:
       - pulsequeue_pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -17,24 +17,35 @@ services:
       timeout: 5s
       retries: 10
     networks:
-      - pulsequeue_net
+      - pulsequeue_internal
 
   redis:
     image: redis:7-alpine
     container_name: pulsequeue-redis
     restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
-    ports:
-      - "6379:6379"
+    security_opt:
+      - no-new-privileges:true
+    command:
+      [
+        "redis-server",
+        "--appendonly",
+        "yes",
+        "--requirepass",
+        "${REDIS_PASSWORD:?Defina REDIS_PASSWORD no arquivo .env}",
+        "--maxmemory",
+        "256mb",
+        "--maxmemory-policy",
+        "noeviction",
+      ]
     volumes:
       - pulsequeue_redis_data:/data
     healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
+      test: ["CMD-SHELL", "redis-cli -a ${REDIS_PASSWORD} ping | grep -q PONG"]
       interval: 5s
       timeout: 5s
       retries: 10
     networks:
-      - pulsequeue_net
+      - pulsequeue_internal
 
   api:
     build:
@@ -42,6 +53,8 @@ services:
       dockerfile: infrastructure/docker/Dockerfile.api
     container_name: pulsequeue-api
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -49,22 +62,24 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: production
-      DATABASE_URL: postgresql://${POSTGRES_USER:-pulsequeue}:${POSTGRES_PASSWORD:-pulsequeue}@postgres:5432/${POSTGRES_DB:-pulsequeue}?schema=public
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pulsequeue}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pulsequeue}?schema=public
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
       API_PORT: 3333
       API_HOST: 0.0.0.0
       CORS_ORIGIN: ${CORS_ORIGIN:-http://localhost:5173}
-      JWT_SECRET: ${JWT_SECRET:-troque-este-segredo-em-producao-com-32-caracteres}
+      JWT_SECRET: ${JWT_SECRET:?Defina JWT_SECRET com pelo menos 32 caracteres no .env}
     ports:
-      - "3333:3333"
+      - "127.0.0.1:3333:3333"
     healthcheck:
       test: ["CMD-SHELL", "wget -qO- http://localhost:3333/health || exit 1"]
       interval: 10s
       timeout: 5s
       retries: 5
     networks:
-      - pulsequeue_net
+      - pulsequeue_internal
+      - pulsequeue_edge
 
   worker:
     build:
@@ -72,6 +87,8 @@ services:
       dockerfile: infrastructure/docker/Dockerfile.worker
     container_name: pulsequeue-worker
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       postgres:
         condition: service_healthy
@@ -79,12 +96,14 @@ services:
         condition: service_healthy
     environment:
       NODE_ENV: production
-      DATABASE_URL: postgresql://${POSTGRES_USER:-pulsequeue}:${POSTGRES_PASSWORD:-pulsequeue}@postgres:5432/${POSTGRES_DB:-pulsequeue}?schema=public
+      DATABASE_URL: postgresql://${POSTGRES_USER:-pulsequeue}:${POSTGRES_PASSWORD}@postgres:5432/${POSTGRES_DB:-pulsequeue}?schema=public
       REDIS_HOST: redis
       REDIS_PORT: 6379
+      REDIS_PASSWORD: ${REDIS_PASSWORD}
+      JWT_SECRET: ${JWT_SECRET}
       WORKER_CONCURRENCY: ${WORKER_CONCURRENCY:-5}
     networks:
-      - pulsequeue_net
+      - pulsequeue_internal
 
   dashboard:
     build:
@@ -94,18 +113,23 @@ services:
         VITE_API_URL: ${VITE_API_URL:-http://localhost:3333}
     container_name: pulsequeue-dashboard
     restart: unless-stopped
+    security_opt:
+      - no-new-privileges:true
     depends_on:
       api:
         condition: service_healthy
     ports:
-      - "5173:80"
+      - "127.0.0.1:5173:8080"
     networks:
-      - pulsequeue_net
+      - pulsequeue_edge
 
 volumes:
   pulsequeue_pg_data:
   pulsequeue_redis_data:
 
 networks:
-  pulsequeue_net:
+  pulsequeue_internal:
+    driver: bridge
+    internal: true
+  pulsequeue_edge:
     driver: bridge

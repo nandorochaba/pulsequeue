@@ -1,4 +1,4 @@
-FROM node:20-alpine AS builder
+FROM node:20.18-alpine AS builder
 WORKDIR /app
 COPY package.json tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
@@ -10,7 +10,9 @@ COPY packages/ packages/
 COPY apps/worker/ apps/worker/
 RUN npm run db:generate -w @pulsequeue/database && npm run build -w @pulsequeue/shared && npm run build -w @pulsequeue/config && npm run build -w @pulsequeue/database && npm run build -w @pulsequeue/worker
 
-FROM node:20-alpine
+FROM node:20.18-alpine
 WORKDIR /app
-COPY --from=builder /app ./
+ENV NODE_ENV=production
+COPY --from=builder --chown=node:node /app ./
+USER node
 CMD ["node", "apps/worker/dist/index.js"]

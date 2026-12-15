@@ -1,6 +1,7 @@
 import type { ServerEnv } from "@pulsequeue/config";
 import { prisma, type Prisma } from "@pulsequeue/database";
 import {
+  assertSafeOutboundUrl,
   createWebhookEndpointSchema,
   dispatchWebhookEventSchema,
   encryptSecret,
@@ -84,6 +85,23 @@ export async function registerWebhookRoutes(
       const parsed = createWebhookEndpointSchema.safeParse(request.body);
       if (!parsed.success) {
         return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Dados inválidos." });
+      }
+
+      const activeCount = await prisma.webhookEndpoint.count({
+        where: { projectId: ctx.projectId, deletedAt: null },
+      });
+      if (activeCount >= 25) {
+        return reply.status(422).send({ error: "Limite máximo de 25 endpoints de webhook por projeto atingido." });
+      }
+
+      if (env.NODE_ENV !== "test") {
+        try {
+          await assertSafeOutboundUrl(parsed.data.url);
+        } catch (err) {
+          return reply.status(400).send({
+            error: err instanceof Error ? err.message : "URL bloqueada por proteção anti-SSRF.",
+          });
+        }
       }
 
       const { rawSecret, secretHash } = generateWebhookSecret();

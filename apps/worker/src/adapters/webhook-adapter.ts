@@ -1,4 +1,8 @@
-import { signWebhookPayload } from "@pulsequeue/shared";
+import {
+  assertSafeOutboundUrl,
+  readBoundedResponseText,
+  signWebhookPayload,
+} from "@pulsequeue/shared";
 
 export interface WebhookDeliveryRequest {
   url: string;
@@ -26,10 +30,12 @@ export interface WebhookDeliveryResult {
 }
 
 export type FetchLike = (input: string, init?: RequestInit) => Promise<Response>;
+export type DnsLookupLike = (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 
 export async function deliverWebhook(
   req: WebhookDeliveryRequest,
-  fetchImpl: FetchLike = fetch
+  fetchImpl: FetchLike = fetch,
+  dnsLookupFn?: DnsLookupLike
 ): Promise<WebhookDeliveryResult> {
   const startedAt = Date.now();
   const bodyString = JSON.stringify({
@@ -48,8 +54,24 @@ export async function deliverWebhook(
     "X-Correlation-Id": req.correlationId,
   };
 
+  // Proteção anti-SSRF antes de qualquer conexão externa (protocolo, IP privado/reservado e DNS)
+  try {
+    await assertSafeOutboundUrl(req.url, { dnsLookupFn });
+  } catch (ssrfErr) {
+    return {
+      ok: false,
+      httpStatus: null,
+      responseBody: null,
+      durationMs: Date.now() - startedAt,
+      errorMessage:
+        ssrfErr instanceof Error ? ssrfErr.message : "Destino bloqueado por política anti-SSRF.",
+      headersSent,
+    };
+  }
+
+  const boundedTimeoutMs = Math.min(Math.max(500, req.timeoutMs), 15_000);
   const controller = new AbortController();
-  const timer = setTimeout(() => controller.abort(), Math.max(500, req.timeoutMs));
+  const timer = setTimeout(() => controller.abort(), boundedTimeoutMs);
 
   try {
     const response = await fetchImpl(req.url, {
@@ -60,10 +82,22 @@ export async function deliverWebhook(
         ...headersSent,
       },
       body: bodyString,
+      redirect: "manual",
       signal: controller.signal,
     });
 
-    const rawText = await response.text().catch(() => "");
+    if (response.status >= 300 && response.status < 400) {
+      return {
+        ok: false,
+        httpStatus: response.status,
+        responseBody: null,
+        durationMs: Date.now() - startedAt,
+        errorMessage: `Redirecionamento HTTP ${response.status} bloqueado por política anti-SSRF.`,
+        headersSent,
+      };
+    }
+
+    const rawText = await readBoundedResponseText(response, 65_536);
     const durationMs = Date.now() - startedAt;
     const ok = response.status >= 200 && response.status < 300;
 
@@ -84,7 +118,7 @@ export async function deliverWebhook(
       responseBody: null,
       durationMs,
       errorMessage: isTimeout
-        ? `Timeout após ${req.timeoutMs}ms`
+        ? `Timeout após ${boundedTimeoutMs}ms`
         : err instanceof Error
           ? err.message
           : "Erro de rede ao entregar webhook",

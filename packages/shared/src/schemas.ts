@@ -1,4 +1,18 @@
 import { z } from "zod";
+import { validateSafeJsonPayload } from "./sanitize.js";
+import { assertSyntacticallySafeWebhookUrl } from "./ssrf.js";
+
+const safePayloadSchema = z
+  .record(z.unknown())
+  .superRefine((val, ctx) => {
+    const check = validateSafeJsonPayload(val);
+    if (!check.ok) {
+      ctx.addIssue({
+        code: z.ZodIssueCode.custom,
+        message: check.reason,
+      });
+    }
+  });
 
 export const backoffPolicySchema = z.object({
   maxAttempts: z.number().int().min(1).max(20).default(5),
@@ -9,18 +23,38 @@ export const backoffPolicySchema = z.object({
 
 export const registerSchema = z.object({
   name: z.string().trim().min(2).max(100),
-  email: z.string().trim().email().max(160).transform((v) => v.toLowerCase()),
-  password: z.string().min(8, "A senha deve ter pelo menos 8 caracteres.").max(128),
+  email: z
+    .string()
+    .trim()
+    .email()
+    .max(160)
+    .transform((v) => v.toLowerCase()),
+  password: z
+    .string()
+    .min(8, "A senha deve ter pelo menos 8 caracteres.")
+    .max(128)
+    .refine(
+      (v) => /[a-z]/.test(v) && /[A-Z]/.test(v) && /\d/.test(v),
+      "A senha deve conter letras maiúsculas, minúsculas e números."
+    ),
   organizationName: z.string().trim().min(2).max(100).optional(),
 });
 
 export const loginSchema = z.object({
-  email: z.string().trim().email().transform((v) => v.toLowerCase()),
-  password: z.string().min(1, "Informe sua senha."),
+  email: z
+    .string()
+    .trim()
+    .email()
+    .transform((v) => v.toLowerCase()),
+  password: z.string().min(1, "Informe sua senha.").max(128),
 });
 
 export const forgotPasswordSchema = z.object({
-  email: z.string().trim().email().transform((v) => v.toLowerCase()),
+  email: z
+    .string()
+    .trim()
+    .email()
+    .transform((v) => v.toLowerCase()),
 });
 
 export const createOrganizationSchema = z.object({
@@ -90,7 +124,7 @@ export const updateQueueSchema = z.object({
 export const enqueueJobSchema = z.object({
   queueId: z.string().uuid(),
   name: z.string().trim().min(1).max(120),
-  payload: z.record(z.unknown()),
+  payload: safePayloadSchema,
   priority: z.number().int().min(1).max(100).default(10),
   delayMs: z.number().int().min(0).max(2_592_000_000).default(0),
   idempotencyKey: z.string().trim().min(4).max(160).optional(),
@@ -102,20 +136,29 @@ export const createWebhookEndpointSchema = z.object({
     .string()
     .trim()
     .url("Informe uma URL HTTP/HTTPS válida.")
-    .refine((u) => u.startsWith("https://") || u.startsWith("http://"), "Apenas HTTP/HTTPS."),
+    .superRefine((u, ctx) => {
+      try {
+        assertSyntacticallySafeWebhookUrl(u);
+      } catch (err) {
+        ctx.addIssue({
+          code: z.ZodIssueCode.custom,
+          message: err instanceof Error ? err.message : "URL bloqueada por política de segurança.",
+        });
+      }
+    }),
   description: z.string().trim().max(200).optional(),
-  events: z.array(z.string().trim().min(2).max(80)).min(1, "Selecione pelo menos um evento."),
-  timeoutMs: z.number().int().min(1000).max(30_000).default(5000),
+  events: z.array(z.string().trim().min(2).max(80)).min(1, "Selecione pelo menos um evento.").max(30),
+  timeoutMs: z.number().int().min(1000).max(15_000).default(5000),
 });
 
 export const dispatchWebhookEventSchema = z.object({
   eventType: z.string().trim().min(2).max(80),
-  payload: z.record(z.unknown()),
+  payload: safePayloadSchema,
 });
 
 export const createNotificationSchema = z.object({
   channel: z.enum(["EMAIL", "WEBHOOK", "WHATSAPP", "HTTP"]),
   recipient: z.string().trim().min(3).max(240),
   subject: z.string().trim().max(160).optional(),
-  payload: z.record(z.unknown()),
+  payload: safePayloadSchema,
 });

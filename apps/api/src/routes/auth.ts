@@ -9,7 +9,13 @@ import {
   verifyPassword,
 } from "@pulsequeue/shared";
 import type { FastifyInstance } from "fastify";
-import { createAuthMiddleware, revokeSessionToken } from "../lib/auth.js";
+import {
+  checkLoginAllowed,
+  clearLoginFailures,
+  createAuthMiddleware,
+  recordLoginFailure,
+  revokeSessionToken,
+} from "../lib/auth.js";
 import { writeAuditLog } from "../services/audit.js";
 
 function slugify(value: string): string {
@@ -27,7 +33,10 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
 
   app.post(
     "/api/v1/auth/register",
-    { schema: { tags: ["Auth"], summary: "Cria conta de usuário e organização inicial" } },
+    {
+      config: { rateLimit: { max: 10, timeWindow: "1 minute" } },
+      schema: { tags: ["Auth"], summary: "Cria conta de usuário e organização inicial" },
+    },
     async (request, reply) => {
       const parsed = registerSchema.safeParse(request.body);
       if (!parsed.success) {
@@ -36,7 +45,7 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
 
       const existing = await prisma.user.findUnique({ where: { email: parsed.data.email } });
       if (existing) {
-        return reply.status(409).send({ error: "E-mail já cadastrado." });
+        return reply.status(409).send({ error: "Não foi possível concluir o cadastro com este e-mail." });
       }
 
       const orgName = parsed.data.organizationName ?? `${parsed.data.name} Workspace`;
@@ -110,11 +119,23 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
 
   app.post(
     "/api/v1/auth/login",
-    { schema: { tags: ["Auth"], summary: "Autentica usuário e retorna token de sessão" } },
+    {
+      config: { rateLimit: { max: 15, timeWindow: "1 minute" } },
+      schema: { tags: ["Auth"], summary: "Autentica usuário e retorna token de sessão" },
+    },
     async (request, reply) => {
       const parsed = loginSchema.safeParse(request.body);
       if (!parsed.success) {
         return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Credenciais inválidas." });
+      }
+
+      const identityKey = `${request.ip}:${parsed.data.email}`;
+      const attemptState = checkLoginAllowed(identityKey);
+      if (!attemptState.allowed) {
+        reply.header("Retry-After", String(attemptState.retryAfterSec ?? 900));
+        return reply.status(429).send({
+          error: "Muitas tentativas de login. Aguarde antes de tentar novamente.",
+        });
       }
 
       const user = await prisma.user.findFirst({
@@ -122,8 +143,11 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
       });
 
       if (!user || !verifyPassword(parsed.data.password, user.passwordHash)) {
+        recordLoginFailure(identityKey);
         return reply.status(401).send({ error: "E-mail ou senha inválidos." });
       }
+
+      clearLoginFailures(identityKey);
 
       const token = signSessionToken(
         { sub: user.id, email: user.email, name: user.name },
@@ -164,7 +188,10 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
 
   app.post(
     "/api/v1/auth/forgot-password",
-    { schema: { tags: ["Auth"], summary: "Solicita recuperação de senha sem vazar existência de conta" } },
+    {
+      config: { rateLimit: { max: 5, timeWindow: "1 minute" } },
+      schema: { tags: ["Auth"], summary: "Solicita recuperação de senha sem vazar existência de conta" },
+    },
     async (request, reply) => {
       const parsed = forgotPasswordSchema.safeParse(request.body);
       if (!parsed.success) {
@@ -187,8 +214,8 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
         return reply.status(403).send({ error: "Endpoint disponível apenas para sessão de usuário." });
       }
 
-      const user = await prisma.user.findUnique({
-        where: { id: request.auth.userId },
+      const user = await prisma.user.findFirst({
+        where: { id: request.auth.userId, deletedAt: null, isActive: true },
         select: {
           id: true,
           name: true,
@@ -214,10 +241,19 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
       });
 
       if (!user) {
-        return reply.status(404).send({ error: "Usuário não encontrado." });
+        return reply.status(401).send({ error: "Usuário não encontrado ou desativado." });
       }
 
-      return { user };
+      return {
+        user: { id: user.id, name: user.name, email: user.email },
+        organizations: user.memberships.map((m) => ({
+          id: m.organization.id,
+          name: m.organization.name,
+          slug: m.organization.slug,
+          role: m.role,
+          projects: m.organization.projects,
+        })),
+      };
     }
   );
 }

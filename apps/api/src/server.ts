@@ -1,4 +1,3 @@
-import { randomUUID } from "node:crypto";
 import cors from "@fastify/cors";
 import helmet from "@fastify/helmet";
 import rateLimit from "@fastify/rate-limit";
@@ -6,7 +5,7 @@ import swagger from "@fastify/swagger";
 import swaggerUi from "@fastify/swagger-ui";
 import { loadServerEnv, type ServerEnv } from "@pulsequeue/config";
 import { prisma } from "@pulsequeue/database";
-import { createLogger } from "@pulsequeue/shared";
+import { createLogger, sanitizeCorrelationId } from "@pulsequeue/shared";
 import Fastify, { type FastifyInstance } from "fastify";
 import { Redis } from "ioredis";
 import { QueueManager } from "./lib/queue-manager.js";
@@ -25,24 +24,32 @@ const logger = createLogger("api");
 export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<FastifyInstance> {
   const app = Fastify({
     logger: false,
+    bodyLimit: 131_072, // 128 KB max JSON body
     requestIdHeader: "x-correlation-id",
-    genReqId: (req) => {
-      const incoming = req.headers["x-correlation-id"];
-      return typeof incoming === "string" && incoming.trim().length > 0
-        ? incoming.trim()
-        : randomUUID();
-    },
+    genReqId: (req) => sanitizeCorrelationId(req.headers["x-correlation-id"]),
   });
 
   const queueManager = new QueueManager(env);
 
   await app.register(helmet, {
-    contentSecurityPolicy: false,
+    contentSecurityPolicy: {
+      directives: {
+        defaultSrc: ["'self'"],
+        scriptSrc: ["'self'", "'unsafe-inline'"],
+        styleSrc: ["'self'", "'unsafe-inline'"],
+        imgSrc: ["'self'", "data:"],
+        connectSrc: ["'self'"],
+        frameAncestors: ["'none'"],
+      },
+    },
+    crossOriginResourcePolicy: { policy: "same-site" },
   });
 
   await app.register(cors, {
     origin: env.CORS_ORIGIN.split(",").map((item) => item.trim()),
     credentials: true,
+    methods: ["GET", "POST", "PATCH", "DELETE", "OPTIONS"],
+    allowedHeaders: ["Content-Type", "Authorization", "X-API-Key", "X-Correlation-Id", "Idempotency-Key"],
   });
 
   await app.register(rateLimit, {
@@ -72,16 +79,48 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
     routePrefix: "/docs",
   });
 
+  app.setErrorHandler((error, request, reply) => {
+    const statusCode =
+      typeof (error as { statusCode?: number }).statusCode === "number"
+        ? (error as { statusCode: number }).statusCode
+        : 500;
+
+    logger.error("HTTP request error", {
+      correlationId: request.id,
+      meta: {
+        method: request.method,
+        path: request.url.split("?")[0],
+        statusCode,
+        errorName: error.name,
+      },
+    });
+
+    if (statusCode >= 500) {
+      return reply.status(500).send({
+        error: "Erro interno ao processar a requisição.",
+        code: "INTERNAL_ERROR",
+        correlationId: request.id,
+      });
+    }
+
+    return reply.status(statusCode).send({
+      error: error.message || "Requisição inválida.",
+      code: (error as { code?: string }).code ?? "BAD_REQUEST",
+      correlationId: request.id,
+    });
+  });
+
   app.addHook("onRequest", async (request, reply) => {
     reply.header("x-correlation-id", request.id);
   });
 
   app.addHook("onResponse", async (request, reply) => {
+    const safePath = request.url.split("?")[0] ?? request.url;
     logger.info("HTTP request completed", {
       correlationId: request.id,
       meta: {
         method: request.method,
-        url: request.url,
+        path: safePath,
         statusCode: reply.statusCode,
       },
     });

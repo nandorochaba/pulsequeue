@@ -1,5 +1,5 @@
-import { createLogger } from "@pulsequeue/shared";
-import type { FetchLike } from "./webhook-adapter.js";
+import { assertSafeOutboundUrl, createLogger } from "@pulsequeue/shared";
+import type { DnsLookupLike, FetchLike } from "./webhook-adapter.js";
 
 const logger = createLogger("worker");
 
@@ -59,12 +59,17 @@ export class SmtpEmailAdapter {
 }
 
 export class HttpNotificationAdapter {
-  constructor(private readonly fetchImpl: FetchLike = fetch) {}
+  constructor(
+    private readonly fetchImpl: FetchLike = fetch,
+    private readonly dnsLookupFn?: DnsLookupLike
+  ) {}
 
   async send(input: NotificationDispatchInput): Promise<NotificationDispatchResult> {
     const startedAt = Date.now();
 
     if (input.recipient.startsWith("http://") || input.recipient.startsWith("https://")) {
+      await assertSafeOutboundUrl(input.recipient, { dnsLookupFn: this.dnsLookupFn });
+
       const controller = new AbortController();
       const timer = setTimeout(() => controller.abort(), 8000);
       try {
@@ -80,8 +85,12 @@ export class HttpNotificationAdapter {
             subject: input.subject,
             payload: input.payload,
           }),
+          redirect: "manual",
           signal: controller.signal,
         });
+        if (res.status >= 300 && res.status < 400) {
+          throw new Error(`Redirecionamento HTTP ${res.status} bloqueado por política anti-SSRF.`);
+        }
         if (!res.ok) {
           throw new Error(`Falha HTTP ${res.status} ao enviar notificação.`);
         }
