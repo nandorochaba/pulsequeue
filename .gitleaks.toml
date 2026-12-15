@@ -1,0 +1,12 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Permite apenas fixtures sintéticas em testes automatizados, seed de demonstração e .env.example"
+paths = [
+  '''^tests/.*\.test\.ts$''',
+  '''^apps/.*/tests/.*\.test\.ts$''',
+  '''^packages/.*/tests/.*\.test\.ts$''',
+  '''^packages/database/src/seed\.ts$''',
+  '''^\.env\.example$''',
+]
