@@ -6,6 +6,7 @@ const serverEnvSchema = z.object({
     .string()
     .min(1)
     .default("postgresql://pulsequeue:pulsequeue@localhost:5432/pulsequeue?schema=public"),
+  REDIS_URL: z.string().optional().default(""),
   REDIS_HOST: z.string().min(1).default("localhost"),
   REDIS_PORT: z.coerce.number().int().positive().default(6379),
   REDIS_PASSWORD: z.string().optional().default(""),
@@ -23,5 +24,28 @@ const serverEnvSchema = z.object({
 export type ServerEnv = z.infer<typeof serverEnvSchema>;
 
 export function loadServerEnv(source: NodeJS.ProcessEnv = process.env): ServerEnv {
-  return serverEnvSchema.parse(source);
+  const normalized: NodeJS.ProcessEnv = { ...source };
+
+  if (!normalized.API_PORT && normalized.PORT) {
+    normalized.API_PORT = normalized.PORT;
+  }
+
+  if (normalized.REDIS_URL) {
+    try {
+      const parsed = new URL(normalized.REDIS_URL);
+      if (!normalized.REDIS_HOST && parsed.hostname) {
+        normalized.REDIS_HOST = parsed.hostname;
+      }
+      if (!normalized.REDIS_PORT && parsed.port) {
+        normalized.REDIS_PORT = parsed.port;
+      }
+      if (!normalized.REDIS_PASSWORD && parsed.password) {
+        normalized.REDIS_PASSWORD = decodeURIComponent(parsed.password);
+      }
+    } catch {
+      // Fallback para REDIS_HOST / REDIS_PORT padrão
+    }
+  }
+
+  return serverEnvSchema.parse(normalized);
 }

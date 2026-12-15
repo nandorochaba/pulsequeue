@@ -15,7 +15,8 @@
     "test:watch": "vitest",
     "db:generate": "npm run db:generate -w @pulsequeue/database",
     "db:migrate": "npm run db:migrate -w @pulsequeue/database",
-    "db:seed": "npm run db:seed -w @pulsequeue/database"
+    "db:seed": "npm run db:seed -w @pulsequeue/database",
+    "start:render": "node scripts/start-render.mjs"
   },
   "devDependencies": {
     "@types/node": "^20.17.16",

@@ -42,7 +42,7 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
         frameAncestors: ["'none'"],
       },
     },
-    crossOriginResourcePolicy: { policy: "same-site" },
+    crossOriginResourcePolicy: { policy: "cross-origin" },
   });
 
   await app.register(cors, {
