@@ -22,17 +22,20 @@ O **PulseQueue** foi projetado para cenários reais de mensageria e automação 
 #### Gestão de Filas
 ![PulseQueue — Gestão de Filas](docs/screenshots/02-filas.png)
 
+#### Jobs e Execuções Assíncronas
+![PulseQueue — Jobs e Execuções Assíncronas](docs/screenshots/03-jobs.png)
+
 #### Webhooks (HMAC-SHA256) e Histórico de Entregas
-![PulseQueue — Webhooks e Histórico de Entregas](docs/screenshots/03-webhooks.png)
+![PulseQueue — Webhooks e Histórico de Entregas](docs/screenshots/04-webhooks.png)
 
 #### Dead Letter Queue (DLQ)
-![PulseQueue — Dead Letter Queue](docs/screenshots/04-dead-letter-queue.png)
+![PulseQueue — Dead Letter Queue](docs/screenshots/05-dead-letter-queue.png)
 
 #### Métricas Operacionais (Latência p50/p95/p99 e Volume por Fila)
-![PulseQueue — Métricas Operacionais](docs/screenshots/05-metricas.png)
+![PulseQueue — Métricas Operacionais](docs/screenshots/06-metricas.png)
 
 #### Logs Estruturados e Auditoria
-![PulseQueue — Logs Estruturados](docs/screenshots/06-logs.png)
+![PulseQueue — Logs Estruturados](docs/screenshots/07-logs.png)
 
 ## Arquitetura
 
