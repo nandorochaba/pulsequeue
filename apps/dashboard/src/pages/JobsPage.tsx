@@ -14,6 +14,7 @@ const STATUS_TABS = [
   { key: "ACTIVE", label: "Processando" },
   { key: "COMPLETED", label: "Concluídos" },
   { key: "FAILED", label: "Falhos" },
+  { key: "CANCELLED", label: "Cancelados" },
 ];
 
 export function JobsPage({ projectId }: JobsPageProps) {
@@ -24,7 +25,7 @@ export function JobsPage({ projectId }: JobsPageProps) {
   const [drawerTab, setDrawerTab] = useState<"details" | "attempts">("details");
   const [showCreateModal, setShowCreateModal] = useState(false);
 
-  const [queueSlug, setQueueSlug] = useState("");
+  const [selectedQueueId, setSelectedQueueId] = useState("");
   const [jobName, setJobName] = useState("");
   const [priority, setPriority] = useState(10);
   const [delayMs, setDelayMs] = useState(0);
@@ -60,11 +61,11 @@ export function JobsPage({ projectId }: JobsPageProps) {
       } catch {
         throw new ApiError("Payload JSON inválido.", 400);
       }
-      const targetSlug = queueSlug || queuesQuery.data?.queues[0]?.slug || "";
-      if (!targetSlug) throw new ApiError("Crie uma fila antes de enviar jobs.", 400);
+      const targetQueueId = selectedQueueId || queuesQuery.data?.queues[0]?.id || "";
+      if (!targetQueueId) throw new ApiError("Crie uma fila antes de enviar jobs.", 400);
 
       return api.createJob(projectId, {
-        queueSlug: targetSlug,
+        queueId: targetQueueId,
         name: jobName,
         payload: parsedPayload,
         priority,
@@ -99,7 +100,7 @@ export function JobsPage({ projectId }: JobsPageProps) {
     },
   });
 
-  const jobs = jobsQuery.data?.jobs ?? [];
+  const jobs = jobsQuery.data?.items ?? [];
   const activeJob = jobDetailQuery.data?.job;
 
   return (
@@ -394,12 +395,12 @@ export function JobsPage({ projectId }: JobsPageProps) {
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">Fila</label>
                   <select
-                    value={queueSlug || queuesQuery.data?.queues[0]?.slug || ""}
-                    onChange={(e) => setQueueSlug(e.target.value)}
+                    value={selectedQueueId || queuesQuery.data?.queues[0]?.id || ""}
+                    onChange={(e) => setSelectedQueueId(e.target.value)}
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg bg-white"
                   >
                     {(queuesQuery.data?.queues ?? []).map((q) => (
-                      <option key={q.id} value={q.slug}>
+                      <option key={q.id} value={q.id}>
                         {q.slug}
                       </option>
                     ))}

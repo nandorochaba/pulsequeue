@@ -269,14 +269,16 @@ export default function App() {
           </div>
 
           <div className="flex items-center gap-2.5">
-            <a
-              href={`${apiBase}/docs`}
-              target="_blank"
-              rel="noreferrer"
-              className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700"
-            >
-              <BookOpen className="h-3.5 w-3.5" /> OpenAPI
-            </a>
+            {(import.meta.env.DEV || import.meta.env.VITE_ENABLE_DOCS === "true") && (
+              <a
+                href={`${apiBase}/docs`}
+                target="_blank"
+                rel="noreferrer"
+                className="inline-flex items-center gap-1.5 rounded-lg border border-slate-200 hover:bg-slate-50 px-3 py-1.5 text-xs font-medium text-slate-700"
+              >
+                <BookOpen className="h-3.5 w-3.5" /> OpenAPI
+              </a>
+            )}
             <button
               onClick={() => setActiveTab("projects")}
               className="inline-flex items-center gap-1.5 rounded-lg bg-[#2563EB] hover:bg-blue-700 text-white px-3.5 py-1.5 text-xs font-medium"

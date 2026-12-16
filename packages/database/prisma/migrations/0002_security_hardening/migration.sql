@@ -1,0 +1,5 @@
+-- AlterEnum
+ALTER TYPE "JobStatus" ADD VALUE IF NOT EXISTS 'CANCELLED';
+
+-- AlterTable
+ALTER TABLE "users" ADD COLUMN IF NOT EXISTS "token_version" INTEGER NOT NULL DEFAULT 1;

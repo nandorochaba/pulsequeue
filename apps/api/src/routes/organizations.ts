@@ -5,6 +5,9 @@ import type { FastifyInstance } from "fastify";
 import { assertProjectAccess, createAuthMiddleware } from "../lib/auth.js";
 import { writeAuditLog } from "../services/audit.js";
 
+const MAX_ORGS_PER_USER = 10;
+const MAX_PROJECTS_PER_ORG = 20;
+
 export async function registerOrganizationAndProjectRoutes(
   app: FastifyInstance,
   env: ServerEnv
@@ -20,7 +23,10 @@ export async function registerOrganizationAndProjectRoutes(
       }
 
       const memberships = await prisma.organizationMember.findMany({
-        where: { userId: request.auth.userId },
+        where: {
+          userId: request.auth.userId,
+          organization: { deletedAt: null },
+        },
         include: {
           organization: {
             include: {
@@ -55,26 +61,46 @@ export async function registerOrganizationAndProjectRoutes(
         return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Dados inválidos." });
       }
 
-      const org = await prisma.organization.create({
-        data: {
-          name: parsed.data.name,
-          slug: parsed.data.slug,
-          members: {
-            create: { userId: request.auth.userId, role: "OWNER" },
-          },
+      const ownedOrgsCount = await prisma.organizationMember.count({
+        where: {
+          userId: request.auth.userId,
+          role: "OWNER",
+          organization: { deletedAt: null },
         },
       });
+      if (ownedOrgsCount >= MAX_ORGS_PER_USER) {
+        return reply.status(422).send({
+          error: `Limite máximo de ${MAX_ORGS_PER_USER} organizações ativas por usuário atingido.`,
+        });
+      }
 
-      await writeAuditLog({
-        organizationId: org.id,
-        actorId: request.auth.userId,
-        action: "organization.created",
-        resource: "organization",
-        resourceId: org.id,
-        correlationId: request.id,
-      });
+      try {
+        const org = await prisma.organization.create({
+          data: {
+            name: parsed.data.name,
+            slug: parsed.data.slug,
+            members: {
+              create: { userId: request.auth.userId, role: "OWNER" },
+            },
+          },
+        });
 
-      return reply.status(201).send({ organization: org });
+        await writeAuditLog({
+          organizationId: org.id,
+          actorId: request.auth.userId,
+          action: "organization.created",
+          resource: "organization",
+          resourceId: org.id,
+          correlationId: request.id,
+        });
+
+        return reply.status(201).send({ organization: org });
+      } catch (err) {
+        if ((err as { code?: string }).code === "P2002") {
+          return reply.status(409).send({ error: "Já existe uma organização com este slug." });
+        }
+        throw err;
+      }
     }
   );
 
@@ -84,7 +110,11 @@ export async function registerOrganizationAndProjectRoutes(
     async (request) => {
       if (request.auth?.kind === "api_key" && request.auth.projectId) {
         const project = await prisma.project.findFirst({
-          where: { id: request.auth.projectId, deletedAt: null },
+          where: {
+            id: request.auth.projectId,
+            deletedAt: null,
+            organization: { deletedAt: null },
+          },
         });
         return { projects: project ? [project] : [] };
       }
@@ -93,6 +123,7 @@ export async function registerOrganizationAndProjectRoutes(
         where: {
           deletedAt: null,
           organization: {
+            deletedAt: null,
             members: { some: { userId: request.auth!.userId! } },
           },
         },
@@ -120,12 +151,11 @@ export async function registerOrganizationAndProjectRoutes(
         return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Dados inválidos." });
       }
 
-      const membership = await prisma.organizationMember.findUnique({
+      const membership = await prisma.organizationMember.findFirst({
         where: {
-          organizationId_userId: {
-            organizationId: parsed.data.organizationId,
-            userId: request.auth.userId,
-          },
+          organizationId: parsed.data.organizationId,
+          userId: request.auth.userId,
+          organization: { deletedAt: null },
         },
       });
 
@@ -133,26 +163,42 @@ export async function registerOrganizationAndProjectRoutes(
         return reply.status(403).send({ error: "Permissão insuficiente para criar projetos." });
       }
 
-      const project = await prisma.project.create({
-        data: {
-          organizationId: parsed.data.organizationId,
-          name: parsed.data.name,
-          slug: parsed.data.slug,
-          description: parsed.data.description,
-        },
+      const projectCount = await prisma.project.count({
+        where: { organizationId: parsed.data.organizationId, deletedAt: null },
       });
+      if (projectCount >= MAX_PROJECTS_PER_ORG) {
+        return reply.status(422).send({
+          error: `Limite máximo de ${MAX_PROJECTS_PER_ORG} projetos ativos por organização atingido.`,
+        });
+      }
 
-      await writeAuditLog({
-        organizationId: project.organizationId,
-        projectId: project.id,
-        actorId: request.auth.userId,
-        action: "project.created",
-        resource: "project",
-        resourceId: project.id,
-        correlationId: request.id,
-      });
+      try {
+        const project = await prisma.project.create({
+          data: {
+            organizationId: parsed.data.organizationId,
+            name: parsed.data.name,
+            slug: parsed.data.slug,
+            description: parsed.data.description,
+          },
+        });
 
-      return reply.status(201).send({ project });
+        await writeAuditLog({
+          organizationId: project.organizationId,
+          projectId: project.id,
+          actorId: request.auth.userId,
+          action: "project.created",
+          resource: "project",
+          resourceId: project.id,
+          correlationId: request.id,
+        });
+
+        return reply.status(201).send({ project });
+      } catch (err) {
+        if ((err as { code?: string }).code === "P2002") {
+          return reply.status(409).send({ error: "Já existe um projeto com este slug nesta organização." });
+        }
+        throw err;
+      }
     }
   );
 

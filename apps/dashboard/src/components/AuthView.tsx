@@ -6,12 +6,15 @@ interface AuthViewProps {
   onAuthenticated: () => void;
 }
 
+const IS_DEMO_MODE =
+  import.meta.env.VITE_DEMO_MODE === "true" || import.meta.env.DEV;
+
 export function AuthView({ onAuthenticated }: AuthViewProps) {
   const [mode, setMode] = useState<"login" | "register" | "forgot">("login");
   const [name, setName] = useState("");
   const [orgName, setOrgName] = useState("");
-  const [email, setEmail] = useState("admin@exemplo.com.br");
-  const [password, setPassword] = useState("PulseQueue@2026");
+  const [email, setEmail] = useState(IS_DEMO_MODE ? "admin@exemplo.com.br" : "");
+  const [password, setPassword] = useState(IS_DEMO_MODE ? "PulseQueue@2026" : "");
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [feedback, setFeedback] = useState<string | null>(null);
@@ -66,11 +69,13 @@ export function AuthView({ onAuthenticated }: AuthViewProps) {
           </p>
         </div>
 
-        <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-4 text-xs text-slate-400 space-y-1.5">
-          <p className="font-medium text-slate-200">Credenciais de demonstração (seed):</p>
-          <p>E-mail: <code className="text-blue-400">admin@exemplo.com.br</code></p>
-          <p>Senha: <code className="text-blue-400">PulseQueue@2026</code></p>
-        </div>
+        {IS_DEMO_MODE && (
+          <div className="rounded-xl bg-slate-900/80 border border-slate-800 p-4 text-xs text-slate-400 space-y-1.5">
+            <p className="font-medium text-slate-200">Credenciais de demonstração (portfólio):</p>
+            <p>E-mail: <code className="text-blue-400">admin@exemplo.com.br</code></p>
+            <p>Senha: <code className="text-blue-400">PulseQueue@2026</code></p>
+          </div>
+        )}
       </div>
 
       <div className="flex-1 flex items-center justify-center p-6">

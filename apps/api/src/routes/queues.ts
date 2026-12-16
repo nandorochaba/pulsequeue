@@ -2,9 +2,11 @@ import type { ServerEnv } from "@pulsequeue/config";
 import { prisma } from "@pulsequeue/database";
 import { createQueueSchema, updateQueueSchema } from "@pulsequeue/shared";
 import type { FastifyInstance } from "fastify";
-import { assertProjectAccess, createAuthMiddleware } from "../lib/auth.js";
+import { assertProjectAccess, assertUuidParam, createAuthMiddleware } from "../lib/auth.js";
 import type { QueueManager } from "../lib/queue-manager.js";
 import { writeAuditLog } from "../services/audit.js";
+
+const MAX_QUEUES_PER_PROJECT = 25;
 
 export async function registerQueueRoutes(
   app: FastifyInstance,
@@ -70,7 +72,7 @@ export async function registerQueueRoutes(
           entry.active += row._count._all;
         } else if (row.status === "COMPLETED") {
           entry.completed += row._count._all;
-        } else if (row.status === "FAILED") {
+        } else if (row.status === "FAILED" || row.status === "CANCELLED") {
           entry.failed += row._count._all;
         } else if (row.status === "DELAYED") {
           entry.delayed += row._count._all;
@@ -119,6 +121,15 @@ export async function registerQueueRoutes(
         return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Dados inválidos." });
       }
 
+      const activeQueuesCount = await prisma.queue.count({
+        where: { projectId: ctx.projectId, deletedAt: null },
+      });
+      if (activeQueuesCount >= MAX_QUEUES_PER_PROJECT) {
+        return reply.status(422).send({
+          error: `Limite máximo de ${MAX_QUEUES_PER_PROJECT} filas ativas por projeto atingido.`,
+        });
+      }
+
       try {
         const queue = await prisma.queue.create({
           data: {
@@ -164,6 +175,7 @@ export async function registerQueueRoutes(
         minRole: ["OWNER", "ADMIN", "MEMBER"],
       });
       if (!ctx) return;
+      if (!assertUuidParam(reply, request.params.queueId, "queueId")) return;
 
       const parsed = updateQueueSchema.safeParse(request.body);
       if (!parsed.success) {
@@ -220,6 +232,7 @@ export async function registerQueueRoutes(
         minRole: ["OWNER", "ADMIN", "MEMBER"],
       });
       if (!ctx) return;
+      if (!assertUuidParam(reply, request.params.queueId, "queueId")) return;
 
       const queue = await prisma.queue.findFirst({
         where: { id: request.params.queueId, projectId: ctx.projectId, deletedAt: null },
@@ -244,6 +257,7 @@ export async function registerQueueRoutes(
         minRole: ["OWNER", "ADMIN", "MEMBER"],
       });
       if (!ctx) return;
+      if (!assertUuidParam(reply, request.params.queueId, "queueId")) return;
 
       const queue = await prisma.queue.findFirst({
         where: { id: request.params.queueId, projectId: ctx.projectId, deletedAt: null },
@@ -268,6 +282,7 @@ export async function registerQueueRoutes(
         minRole: ["OWNER", "ADMIN"],
       });
       if (!ctx) return;
+      if (!assertUuidParam(reply, request.params.queueId, "queueId")) return;
 
       const queue = await prisma.queue.findFirst({
         where: { id: request.params.queueId, projectId: ctx.projectId, deletedAt: null },

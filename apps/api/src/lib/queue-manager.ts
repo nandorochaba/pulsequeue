@@ -2,10 +2,17 @@ import type { ServerEnv } from "@pulsequeue/config";
 import { Queue } from "bullmq";
 import { Redis } from "ioredis";
 
+export type InternalQueueSlug =
+  | "webhook-deliveries"
+  | "email-notifications"
+  | "whatsapp-messages"
+  | "notification-http";
+
 export interface QueueEnqueueInput {
   projectId: string;
   queueSlug: string;
   jobDbId: string;
+  customBullJobId?: string;
   name: string;
   payload: Record<string, unknown>;
   priority: number;
@@ -45,15 +52,23 @@ export class QueueManager {
     return q;
   }
 
+  /**
+   * Usa o UUID completo do projeto e namespace explícito `pq_user_` para evitar
+   * colisão cross-tenant (32-bit prefix) e colisão com filas internas do sistema.
+   */
   buildQueueKey(projectId: string, queueSlug: string): string {
-    return `pq_${projectId.slice(0, 8)}_${queueSlug}`;
+    return `pq_user_${projectId}_${queueSlug}`;
   }
 
-  async enqueue(input: QueueEnqueueInput): Promise<string | null> {
+  buildInternalQueueKey(projectId: string, internalSlug: InternalQueueSlug): string {
+    return `pq_sys_${projectId}_${internalSlug}`;
+  }
+
+  private async enqueueToKey(queueKey: string, input: QueueEnqueueInput): Promise<string | null> {
+    const bullId = input.customBullJobId ?? input.jobDbId;
     if (this.env.NODE_ENV === "test") {
-      return `bull_test_${input.jobDbId.slice(0, 8)}`;
+      return `bull_test_${bullId.slice(0, 8)}`;
     }
-    const queueKey = this.buildQueueKey(input.projectId, input.queueSlug);
     const queue = this.getBullQueue(queueKey);
     const bullJob = await queue.add(
       input.name,
@@ -65,7 +80,7 @@ export class QueueManager {
         correlationId: input.correlationId,
       },
       {
-        jobId: input.jobDbId,
+        jobId: bullId,
         priority: input.priority,
         delay: input.delayMs > 0 ? input.delayMs : undefined,
         attempts: input.maxAttempts,
@@ -78,6 +93,27 @@ export class QueueManager {
       }
     );
     return bullJob.id ?? null;
+  }
+
+  async enqueue(input: QueueEnqueueInput): Promise<string | null> {
+    const queueKey = this.buildQueueKey(input.projectId, input.queueSlug);
+    return this.enqueueToKey(queueKey, input);
+  }
+
+  async enqueueInternal(
+    input: Omit<QueueEnqueueInput, "queueSlug"> & { queueSlug: InternalQueueSlug }
+  ): Promise<string | null> {
+    const queueKey = this.buildInternalQueueKey(input.projectId, input.queueSlug);
+    return this.enqueueToKey(queueKey, input);
+  }
+
+  async removeJob(projectId: string, queueSlug: string, bullJobId: string): Promise<boolean> {
+    if (this.env.NODE_ENV === "test") return true;
+    const queue = this.getBullQueue(this.buildQueueKey(projectId, queueSlug));
+    const existing = await queue.getJob(bullJobId);
+    if (!existing) return false;
+    await existing.remove().catch(() => {});
+    return true;
   }
 
   async pause(projectId: string, queueSlug: string): Promise<void> {

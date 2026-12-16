@@ -26,6 +26,7 @@ enum JobStatus {
   FAILED
   DELAYED
   WAITING_RETRY
+  CANCELLED
 }
 
 enum DeliveryStatus {
@@ -53,6 +54,7 @@ model User {
   name          String
   email         String               @unique
   passwordHash  String               @map("password_hash")
+  tokenVersion  Int                  @default(1) @map("token_version")
   isActive      Boolean              @default(true) @map("is_active")
   createdAt     DateTime             @default(now()) @map("created_at")
   updatedAt     DateTime             @updatedAt @map("updated_at")

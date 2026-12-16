@@ -17,6 +17,8 @@ import {
 
 const logger = createLogger("worker");
 
+export type ProcessorMode = "standard" | "webhook" | "notification";
+
 export interface BullJobLike {
   id?: string | number;
   name: string;
@@ -36,15 +38,20 @@ export interface BullJobLike {
 export interface ProcessorDeps {
   db: typeof prisma;
   jwtSecret: string;
+  webhookEncryptionKey?: string;
   deliverWebhookFn: (req: WebhookDeliveryRequest) => Promise<WebhookDeliveryResult>;
   emailAdapter: SmtpEmailAdapter;
   httpAdapter: HttpNotificationAdapter;
 }
 
-export function createDefaultProcessorDeps(jwtSecret: string): ProcessorDeps {
+export function createDefaultProcessorDeps(
+  jwtSecret: string,
+  webhookEncryptionKey?: string
+): ProcessorDeps {
   return {
     db: prisma,
     jwtSecret,
+    webhookEncryptionKey: webhookEncryptionKey ?? jwtSecret,
     deliverWebhookFn: deliverWebhook,
     emailAdapter: new SmtpEmailAdapter({
       host: process.env.SMTP_HOST,
@@ -57,18 +64,23 @@ export function createDefaultProcessorDeps(jwtSecret: string): ProcessorDeps {
   };
 }
 
+/**
+ * Despacha o processamento exclusivamente pelo modo da fila (standard, webhook ou notification),
+ * nunca confiando no prefixo `job.name` definido pelo cliente (mitiga PQ-AUD-01).
+ */
 export async function processQueueJob(
   job: BullJobLike,
-  deps: ProcessorDeps
+  deps: ProcessorDeps,
+  mode: ProcessorMode = "standard"
 ): Promise<Record<string, unknown>> {
   const correlationId = job.data.correlationId ?? String(job.id ?? "unknown");
   const payload = job.data.payload ?? {};
 
-  if (job.name.startsWith("webhook:")) {
+  if (mode === "webhook") {
     return handleWebhookJob(job, deps, correlationId, payload);
   }
 
-  if (job.name.startsWith("notify:")) {
+  if (mode === "notification") {
     return handleNotificationJob(job, deps, correlationId, payload);
   }
 
@@ -81,16 +93,45 @@ async function handleWebhookJob(
   correlationId: string,
   payload: Record<string, unknown>
 ): Promise<Record<string, unknown>> {
+  const projectId = job.data.projectId;
+  if (!projectId) {
+    return { skipped: true, reason: "missing_project_id" };
+  }
+
   const deliveryId = String(payload.deliveryId ?? job.data.jobDbId ?? "");
   const endpointId = String(payload.endpointId ?? "");
-  const eventType = String(payload.eventType ?? job.name.replace("webhook:", ""));
+  const eventType = String(payload.eventType ?? job.name.replace(/^webhook:/, ""));
   const attemptNumber = job.attemptsMade + 1;
   const maxAttempts = job.opts?.attempts ?? 5;
 
-  const endpoint = await deps.db.webhookEndpoint.findUnique({ where: { id: endpointId } });
-  if (!endpoint || !endpoint.isActive) {
+  // Isolamento multi-tenant obrigatório: delivery e endpoint devem pertencer ao mesmo projectId
+  const delivery = await deps.db.webhookDelivery.findFirst({
+    where: {
+      id: deliveryId,
+      endpointId,
+      endpoint: {
+        projectId,
+        deletedAt: null,
+      },
+    },
+    include: {
+      endpoint: true,
+    },
+  });
+
+  if (!delivery) {
+    logger.warn("Entrega de webhook ignorada por violação ou ausência de escopo de projeto", {
+      correlationId,
+      projectId,
+      meta: { deliveryId, endpointId },
+    });
+    return { skipped: true, reason: "delivery_not_found_in_project" };
+  }
+
+  const endpoint = delivery.endpoint;
+  if (!endpoint.isActive || endpoint.deletedAt) {
     await deps.db.webhookDelivery.update({
-      where: { id: deliveryId },
+      where: { id: delivery.id },
       data: {
         status: "FAILED",
         attempt: attemptNumber,
@@ -100,12 +141,20 @@ async function handleWebhookJob(
     return { skipped: true, reason: "endpoint_inactive" };
   }
 
-  const rawSecret = decryptSecret(endpoint.secretEnc, deps.jwtSecret);
+  const encKey = deps.webhookEncryptionKey ?? deps.jwtSecret;
+  let rawSecret: string;
+  try {
+    rawSecret = decryptSecret(endpoint.secretEnc, encKey);
+  } catch {
+    // Fallback controlado caso existam registros legados criptografados com jwtSecret antes da migração HKDF
+    rawSecret = decryptSecret(endpoint.secretEnc, deps.jwtSecret);
+  }
+
   const result = await deps.deliverWebhookFn({
     url: endpoint.url,
     secret: rawSecret,
     eventType,
-    deliveryId,
+    deliveryId: delivery.id,
     correlationId,
     payload: payload.body ?? payload,
     timeoutMs: endpoint.timeoutMs,
@@ -113,7 +162,7 @@ async function handleWebhookJob(
 
   if (result.ok) {
     await deps.db.webhookDelivery.update({
-      where: { id: deliveryId },
+      where: { id: delivery.id },
       data: {
         status: "SUCCESS",
         httpStatus: result.httpStatus,
@@ -129,7 +178,7 @@ async function handleWebhookJob(
 
   const willRetry = attemptNumber < maxAttempts;
   await deps.db.webhookDelivery.update({
-    where: { id: deliveryId },
+    where: { id: delivery.id },
     data: {
       status: willRetry ? "PENDING" : "FAILED",
       httpStatus: result.httpStatus,
@@ -149,14 +198,33 @@ async function handleNotificationJob(
   correlationId: string,
   payload: Record<string, unknown>
 ): Promise<Record<string, unknown>> {
+  const projectId = job.data.projectId;
+  if (!projectId) {
+    return { skipped: true, reason: "missing_project_id" };
+  }
+
   const notificationId = String(payload.notificationId ?? job.data.jobDbId ?? "");
-  const channel = String(payload.channel ?? "EMAIL").toUpperCase() as NotificationDispatchInput["channel"];
+
+  // Isolamento multi-tenant obrigatório: a notificação deve pertencer ao projectId do job
+  const existingNotification = await deps.db.notificationEvent.findFirst({
+    where: { id: notificationId, projectId },
+  });
+  if (!existingNotification) {
+    logger.warn("Notificação ignorada por violação ou ausência de escopo de projeto", {
+      correlationId,
+      projectId,
+      meta: { notificationId },
+    });
+    return { skipped: true, reason: "notification_not_found_in_project" };
+  }
+
+  const channel = existingNotification.channel as NotificationDispatchInput["channel"];
   const input: NotificationDispatchInput = {
-    notificationId,
+    notificationId: existingNotification.id,
     channel,
-    recipient: String(payload.recipient ?? ""),
-    subject: typeof payload.subject === "string" ? payload.subject : null,
-    payload: (payload.data as Record<string, unknown>) ?? {},
+    recipient: existingNotification.recipient,
+    subject: existingNotification.subject,
+    payload: (existingNotification.payload as Record<string, unknown>) ?? {},
     correlationId,
   };
 
@@ -166,8 +234,8 @@ async function handleNotificationJob(
         ? await deps.emailAdapter.send(input)
         : await deps.httpAdapter.send(input);
 
-    await deps.db.notificationEvent.update({
-      where: { id: notificationId },
+    await deps.db.notificationEvent.updateMany({
+      where: { id: existingNotification.id, projectId },
       data: {
         status: "SENT",
         sentAt: new Date(),
@@ -176,14 +244,14 @@ async function handleNotificationJob(
     });
 
     return {
-      notificationId,
+      notificationId: existingNotification.id,
       provider: dispatchResult.provider,
       durationMs: dispatchResult.durationMs,
     };
   } catch (err) {
     const errorMessage = err instanceof Error ? err.message : "Erro ao processar notificação.";
-    await deps.db.notificationEvent.update({
-      where: { id: notificationId },
+    await deps.db.notificationEvent.updateMany({
+      where: { id: existingNotification.id, projectId },
       data: {
         status: "FAILED",
         errorMessage,
@@ -209,6 +277,28 @@ async function handleStandardJob(
         include: { queue: true },
       })
     : null;
+
+  // Respeita cancelamento manual ou exclusão lógica da fila antes de executar (PQ-AUD-08)
+  if (dbJob && (dbJob.status === "CANCELLED" || Boolean(dbJob.queue?.deletedAt))) {
+    logger.info("Job ignorado pois foi cancelado ou pertence a fila removida", {
+      correlationId,
+      jobId: dbJob.id,
+      queueId: dbJob.queueId,
+      projectId: dbJob.queue.projectId,
+      meta: { status: dbJob.status },
+    });
+    return { skipped: true, reason: "job_cancelled" };
+  }
+
+  // Isolamento multi-tenant defensivo caso projectId esteja presente nos metadados do BullMQ
+  if (dbJob && job.data.projectId && dbJob.queue.projectId !== job.data.projectId) {
+    logger.warn("Job ignorado por divergência de projectId entre BullMQ e PostgreSQL", {
+      correlationId,
+      jobId: dbJob.id,
+      projectId: job.data.projectId,
+    });
+    return { skipped: true, reason: "project_mismatch" };
+  }
 
   const maxAttempts = dbJob?.maxAttempts ?? job.opts?.attempts ?? 3;
   const retryPolicy = dbJob?.queue

@@ -1,4 +1,4 @@
-import { assertSafeOutboundUrl, createLogger } from "@pulsequeue/shared";
+import { assertSafeOutboundUrl, createLogger, safePinnedHttpRequest } from "@pulsequeue/shared";
 import type { DnsLookupLike, FetchLike } from "./webhook-adapter.js";
 
 const logger = createLogger("worker");
@@ -60,14 +60,54 @@ export class SmtpEmailAdapter {
 
 export class HttpNotificationAdapter {
   constructor(
-    private readonly fetchImpl: FetchLike = fetch,
+    private readonly fetchImpl?: FetchLike,
     private readonly dnsLookupFn?: DnsLookupLike
   ) {}
 
   async send(input: NotificationDispatchInput): Promise<NotificationDispatchResult> {
     const startedAt = Date.now();
+    const isHttpTarget =
+      /^https?:\/\//i.test(input.recipient) ||
+      input.channel === "HTTP" ||
+      input.channel === "WEBHOOK";
 
-    if (input.recipient.startsWith("http://") || input.recipient.startsWith("https://")) {
+    if (isHttpTarget) {
+      const bodyString = JSON.stringify({
+        notificationId: input.notificationId,
+        channel: input.channel,
+        subject: input.subject,
+        payload: input.payload,
+      });
+
+      const headers = {
+        "Content-Type": "application/json",
+        "X-Correlation-Id": input.correlationId,
+      };
+
+      if (!this.fetchImpl) {
+        const res = await safePinnedHttpRequest({
+          url: input.recipient,
+          method: "POST",
+          headers,
+          body: bodyString,
+          timeoutMs: 8000,
+          maxResponseBytes: 16_384,
+          dnsLookupFn: this.dnsLookupFn,
+        });
+        if (res.status >= 300 && res.status < 400) {
+          throw new Error(`Redirecionamento HTTP ${res.status} bloqueado por política anti-SSRF.`);
+        }
+        if (res.status < 200 || res.status >= 300) {
+          throw new Error(`Falha HTTP ${res.status} ao enviar notificação.`);
+        }
+        return {
+          delivered: true,
+          provider: "http",
+          detail: `HTTP ${res.status}`,
+          durationMs: Date.now() - startedAt,
+        };
+      }
+
       await assertSafeOutboundUrl(input.recipient, { dnsLookupFn: this.dnsLookupFn });
 
       const controller = new AbortController();
@@ -75,16 +115,8 @@ export class HttpNotificationAdapter {
       try {
         const res = await this.fetchImpl(input.recipient, {
           method: "POST",
-          headers: {
-            "Content-Type": "application/json",
-            "X-Correlation-Id": input.correlationId,
-          },
-          body: JSON.stringify({
-            notificationId: input.notificationId,
-            channel: input.channel,
-            subject: input.subject,
-            payload: input.payload,
-          }),
+          headers,
+          body: bodyString,
           redirect: "manual",
           signal: controller.signal,
         });

@@ -1,11 +1,17 @@
 FROM node:20.18-alpine AS builder
 WORKDIR /app
 ARG VITE_API_URL=http://localhost:3333
+ARG VITE_DEMO_MODE=false
 ENV VITE_API_URL=${VITE_API_URL}
-COPY package.json tsconfig.base.json ./
+ENV VITE_DEMO_MODE=${VITE_DEMO_MODE}
+COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
+COPY packages/config/package.json packages/config/
+COPY packages/database/package.json packages/database/
+COPY apps/api/package.json apps/api/
+COPY apps/worker/package.json apps/worker/
 COPY apps/dashboard/package.json apps/dashboard/
-RUN npm install --workspaces --include-workspace-root=false
+RUN npm ci
 COPY packages/shared/ packages/shared/
 COPY apps/dashboard/ apps/dashboard/
 RUN npm run build -w @pulsequeue/shared && npm run build -w @pulsequeue/dashboard

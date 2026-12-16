@@ -22,9 +22,14 @@ import { registerWebhookRoutes } from "./routes/webhooks.js";
 
 const logger = createLogger("api");
 
+const HEALTH_CACHE_TTL_MS = 3000;
+
 export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<FastifyInstance> {
+  const enableSwagger = env.ENABLE_SWAGGER ?? env.NODE_ENV !== "production";
+
   const app = Fastify({
     logger: false,
+    trustProxy: env.TRUST_PROXY,
     bodyLimit: 131_072, // 128 KB max JSON body
     requestIdHeader: "x-correlation-id",
     genReqId: (req) => sanitizeCorrelationId(req.headers["x-correlation-id"]),
@@ -32,12 +37,25 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
 
   const queueManager = new QueueManager(env);
 
+  let authRedis: Redis | null = null;
+  if (env.NODE_ENV !== "test") {
+    authRedis = new Redis({
+      host: env.REDIS_HOST,
+      port: env.REDIS_PORT,
+      password: env.REDIS_PASSWORD || undefined,
+      maxRetriesPerRequest: 1,
+      enableReadyCheck: true,
+    });
+    authRedis.on("error", () => {});
+    setAuthRedisClient(authRedis);
+  }
+
   await app.register(helmet, {
     contentSecurityPolicy: {
       directives: {
         defaultSrc: ["'self'"],
-        scriptSrc: ["'self'", "'unsafe-inline'"],
-        styleSrc: ["'self'", "'unsafe-inline'"],
+        scriptSrc: enableSwagger ? ["'self'", "'unsafe-inline'"] : ["'self'"],
+        styleSrc: enableSwagger ? ["'self'", "'unsafe-inline'"] : ["'self'"],
         imgSrc: ["'self'", "data:"],
         connectSrc: ["'self'"],
         frameAncestors: ["'none'"],
@@ -56,35 +74,42 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
   await app.register(rateLimit, {
     max: 120,
     timeWindow: "1 minute",
+    ...(authRedis ? { redis: authRedis, skipOnError: true } : {}),
   });
 
-  await app.register(swagger, {
-    openapi: {
-      info: {
-        title: "PulseQueue API",
-        description:
-          "API REST para gerenciamento de filas BullMQ, processamento assíncrono, DLQ, idempotência, webhooks HMAC-SHA256 e notificações.",
-        version: "1.0.0",
+  if (enableSwagger) {
+    await app.register(swagger, {
+      openapi: {
+        info: {
+          title: "PulseQueue API",
+          description:
+            "API REST para gerenciamento de filas BullMQ, processamento assíncrono, DLQ, idempotência, webhooks HMAC-SHA256 e notificações.",
+          version: "1.0.0",
+        },
+        tags: [
+          { name: "Health", description: "Monitoramento, métricas e SSE" },
+          { name: "Auth", description: "Autenticação, organizações, projetos e API Keys" },
+          { name: "Queues", description: "Gerenciamento de filas BullMQ" },
+          { name: "Jobs", description: "Enfileiramento, inspeção, DLQ e notificações" },
+          { name: "Webhooks", description: "Endpoints, eventos e entregas assinadas com HMAC-SHA256" },
+        ],
       },
-      tags: [
-        { name: "Health", description: "Monitoramento, métricas e SSE" },
-        { name: "Auth", description: "Autenticação, organizações, projetos e API Keys" },
-        { name: "Queues", description: "Gerenciamento de filas BullMQ" },
-        { name: "Jobs", description: "Enfileiramento, inspeção, DLQ e notificações" },
-        { name: "Webhooks", description: "Endpoints, eventos e entregas assinadas com HMAC-SHA256" },
-      ],
-    },
-  });
+    });
 
-  await app.register(swaggerUi, {
-    routePrefix: "/docs",
-  });
+    await app.register(swaggerUi, {
+      routePrefix: "/docs",
+    });
+  }
 
   app.setErrorHandler((error, request, reply) => {
+    const errRecord = (error && typeof error === "object" ? error : {}) as {
+      statusCode?: number;
+      name?: string;
+      message?: string;
+      code?: string;
+    };
     const statusCode =
-      typeof (error as { statusCode?: number }).statusCode === "number"
-        ? (error as { statusCode: number }).statusCode
-        : 500;
+      typeof errRecord.statusCode === "number" ? errRecord.statusCode : 500;
 
     logger.error("HTTP request error", {
       correlationId: request.id,
@@ -92,7 +117,7 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
         method: request.method,
         path: request.url.split("?")[0],
         statusCode,
-        errorName: error.name,
+        errorName: errRecord.name ?? "Error",
       },
     });
 
@@ -105,8 +130,8 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
     }
 
     return reply.status(statusCode).send({
-      error: error.message || "Requisição inválida.",
-      code: (error as { code?: string }).code ?? "BAD_REQUEST",
+      error: errRecord.message || "Requisição inválida.",
+      code: errRecord.code ?? "BAD_REQUEST",
       correlationId: request.id,
     });
   });
@@ -127,19 +152,6 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
     });
   });
 
-  let authRedis: Redis | null = null;
-  if (env.NODE_ENV !== "test") {
-    authRedis = new Redis({
-      host: env.REDIS_HOST,
-      port: env.REDIS_PORT,
-      password: env.REDIS_PASSWORD || undefined,
-      maxRetriesPerRequest: 1,
-      enableReadyCheck: true,
-    });
-    authRedis.on("error", () => {});
-    setAuthRedisClient(authRedis);
-  }
-
   app.addHook("onClose", async () => {
     setAuthRedisClient(null);
     if (authRedis) {
@@ -147,6 +159,16 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
     }
     await queueManager.close();
   });
+
+  let cachedHealth: {
+    expiresAt: number;
+    payload: {
+      service: string;
+      status: "ok" | "degraded";
+      timestamp: string;
+      dependencies: { postgres: "up" | "down"; redis: "up" | "down" };
+    };
+  } | null = null;
 
   app.get(
     "/health",
@@ -157,6 +179,11 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
       },
     },
     async () => {
+      const now = Date.now();
+      if (env.NODE_ENV !== "test" && cachedHealth && cachedHealth.expiresAt > now) {
+        return cachedHealth.payload;
+      }
+
       let postgresStatus: "up" | "down" = "down";
       let redisStatus: "up" | "down" = "down";
 
@@ -167,36 +194,34 @@ export async function buildApiServer(env: ServerEnv = loadServerEnv()): Promise<
         postgresStatus = "down";
       }
 
-      const redis = new Redis({
-        host: env.REDIS_HOST,
-        port: env.REDIS_PORT,
-        password: env.REDIS_PASSWORD || undefined,
-        lazyConnect: true,
-        maxRetriesPerRequest: 1,
-        connectTimeout: 1500,
-      });
-
-      try {
-        await redis.connect();
-        const pong = await redis.ping();
-        if (pong === "PONG") {
-          redisStatus = "up";
+      if (authRedis) {
+        try {
+          const pong = await authRedis.ping();
+          if (pong === "PONG") {
+            redisStatus = "up";
+          }
+        } catch {
+          redisStatus = "down";
         }
-      } catch {
+      } else {
         redisStatus = "down";
-      } finally {
-        redis.disconnect();
       }
 
-      return {
+      const payload = {
         service: "pulsequeue-api",
-        status: postgresStatus === "up" && redisStatus === "up" ? "ok" : "degraded",
+        status: postgresStatus === "up" && redisStatus === "up" ? ("ok" as const) : ("degraded" as const),
         timestamp: new Date().toISOString(),
         dependencies: {
           postgres: postgresStatus,
           redis: redisStatus,
         },
       };
+
+      if (env.NODE_ENV !== "test") {
+        cachedHealth = { expiresAt: now + HEALTH_CACHE_TTL_MS, payload };
+      }
+
+      return payload;
     }
   );
 

@@ -25,6 +25,10 @@ services:
         value: 0.0.0.0
       - key: WORKER_CONCURRENCY
         value: "5"
+      - key: TRUST_PROXY
+        value: "loopback, linklocal, uniquelocal"
+      - key: ENABLE_SWAGGER
+        value: "false"
       - key: RUN_DEMO_SEED
         value: "true"
       - key: DATABASE_URL
@@ -37,6 +41,8 @@ services:
           name: pulsequeue-redis
           property: connectionString
       - key: JWT_SECRET
+        generateValue: true
+      - key: WEBHOOK_ENCRYPTION_KEY
         generateValue: true
       - key: CORS_ORIGIN
         value: https://pulsequeue-sigma.vercel.app,https://pulsequeue-nando-rochas-projects.vercel.app

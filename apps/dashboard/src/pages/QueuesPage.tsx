@@ -36,10 +36,12 @@ export function QueuesPage({ projectId }: QueuesPageProps) {
         slug: slug || name.toLowerCase().replace(/[^a-z0-9]+/g, "-"),
         description: description || undefined,
         concurrency,
-        maxAttempts,
-        initialDelayMs,
-        backoffMult,
-        maxDelayMs,
+        retryPolicy: {
+          maxAttempts,
+          initialDelayMs,
+          multiplier: backoffMult,
+          maxDelayMs,
+        },
       }),
     onSuccess: () => {
       void qc.invalidateQueries({ queryKey: ["queues", projectId] });
@@ -148,10 +150,10 @@ export function QueuesPage({ projectId }: QueuesPageProps) {
                         {q.status === "ACTIVE" ? "Ativa" : "Pausada"}
                       </span>
                     </td>
-                    <td className="px-4 py-3 text-right text-slate-700">{formatNumber(q.counts?.waiting ?? 0)}</td>
-                    <td className="px-4 py-3 text-right text-slate-700">{formatNumber(q.counts?.active ?? 0)}</td>
-                    <td className="px-4 py-3 text-right text-slate-700">{formatNumber(q.counts?.completed ?? 0)}</td>
-                    <td className="px-4 py-3 text-right text-rose-600 font-medium">{formatNumber(q.counts?.failed ?? 0)}</td>
+                    <td className="px-4 py-3 text-right text-slate-700">{formatNumber(q.stats?.waiting ?? 0)}</td>
+                    <td className="px-4 py-3 text-right text-slate-700">{formatNumber(q.stats?.active ?? 0)}</td>
+                    <td className="px-4 py-3 text-right text-slate-700">{formatNumber(q.stats?.completed ?? 0)}</td>
+                    <td className="px-4 py-3 text-right text-rose-600 font-medium">{formatNumber(q.stats?.failed ?? 0)}</td>
                     <td className="px-4 py-3 text-right" onClick={(e) => e.stopPropagation()}>
                       <div className="inline-flex items-center gap-1.5">
                         <button

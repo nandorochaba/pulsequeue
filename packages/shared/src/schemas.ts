@@ -3,12 +3,12 @@ import { validateSafeJsonPayload } from "./sanitize.js";
 import { assertSyntacticallySafeWebhookUrl } from "./ssrf.js";
 
 const safePayloadSchema = z
-  .record(z.unknown())
+  .record(z.string(), z.unknown())
   .superRefine((val, ctx) => {
     const check = validateSafeJsonPayload(val);
     if (!check.ok) {
       ctx.addIssue({
-        code: z.ZodIssueCode.custom,
+        code: "custom",
         message: check.reason,
       });
     }
@@ -122,7 +122,12 @@ export const createQueueSchema = z.object({
     .regex(/^[a-z0-9-]+$/, "Use apenas letras minúsculas, números e hífens."),
   description: z.string().trim().max(240).optional(),
   concurrency: z.number().int().min(1).max(100).default(5),
-  retryPolicy: backoffPolicySchema.default({}),
+  retryPolicy: backoffPolicySchema.default({
+    maxAttempts: 5,
+    initialDelayMs: 2000,
+    multiplier: 2,
+    maxDelayMs: 60_000,
+  }),
 });
 
 export const updateQueueSchema = z.object({
@@ -135,12 +140,20 @@ export const updateQueueSchema = z.object({
 
 export const enqueueJobSchema = z.object({
   queueId: z.string().uuid(),
-  name: z.string().trim().min(1).max(120),
+  name: z
+    .string()
+    .trim()
+    .min(1)
+    .max(120)
+    .refine(
+      (v) => !/^(webhook|notify):/i.test(v),
+      "Os prefixos internos 'webhook:' e 'notify:' são reservados ao sistema."
+    ),
   payload: safePayloadSchema,
   priority: z.number().int().min(1).max(100).default(10),
   delayMs: z.number().int().min(0).max(2_592_000_000).default(0),
   idempotencyKey: z.string().trim().min(4).max(160).optional(),
-  correlationId: z.string().trim().min(4).max(120).optional(),
+  correlationId: z.string().trim().min(4).max(64).optional(),
 });
 
 export const createWebhookEndpointSchema = z.object({
@@ -153,7 +166,7 @@ export const createWebhookEndpointSchema = z.object({
         assertSyntacticallySafeWebhookUrl(u);
       } catch (err) {
         ctx.addIssue({
-          code: z.ZodIssueCode.custom,
+          code: "custom",
           message: err instanceof Error ? err.message : "URL bloqueada por política de segurança.",
         });
       }
@@ -168,9 +181,40 @@ export const dispatchWebhookEventSchema = z.object({
   payload: safePayloadSchema,
 });
 
-export const createNotificationSchema = z.object({
-  channel: z.enum(["EMAIL", "WEBHOOK", "WHATSAPP", "HTTP"]),
-  recipient: z.string().trim().min(3).max(240),
-  subject: z.string().trim().max(160).optional(),
-  payload: safePayloadSchema,
+export const verifyWebhookSignatureSchema = z.object({
+  payload: z.string().min(1).max(65_536),
+  secret: z.string().min(1).max(256),
+  signatureHeader: z.string().min(1).max(512),
 });
+
+export const createNotificationSchema = z
+  .object({
+    channel: z.enum(["EMAIL", "WEBHOOK", "WHATSAPP", "HTTP"]),
+    recipient: z.string().trim().min(3).max(240),
+    subject: z.string().trim().max(160).optional(),
+    payload: safePayloadSchema,
+  })
+  .superRefine((val, ctx) => {
+    if (val.channel === "EMAIL") {
+      if (!z.string().email().safeParse(val.recipient).success) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["recipient"],
+          message: "Informe um endereço de e-mail válido para o canal EMAIL.",
+        });
+      }
+      return;
+    }
+
+    if (val.channel === "WEBHOOK" || val.channel === "HTTP") {
+      try {
+        assertSyntacticallySafeWebhookUrl(val.recipient);
+      } catch (err) {
+        ctx.addIssue({
+          code: "custom",
+          path: ["recipient"],
+          message: err instanceof Error ? err.message : "URL de destino bloqueada por política anti-SSRF.",
+        });
+      }
+    }
+  });

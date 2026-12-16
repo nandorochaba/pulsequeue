@@ -3,6 +3,7 @@ import {
   createDecipheriv,
   createHash,
   createHmac,
+  hkdfSync,
   randomBytes,
   scryptSync,
   timingSafeEqual,
@@ -10,6 +11,12 @@ import {
 
 const SCRYPT_KEYLEN = 64;
 const DEFAULT_REPLAY_WINDOW_SEC = 300;
+
+/**
+ * Hash scrypt dummy pré-computado para equalização de tempo no login
+ * quando o usuário não existe no banco (mitiga timing side-channel).
+ */
+export const DUMMY_PASSWORD_HASH = hashPassword("pulsequeue-timing-equalization-dummy-secret");
 
 export function hashPassword(password: string): string {
   const salt = randomBytes(16).toString("hex");
@@ -30,6 +37,15 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 
 export function sha256Hex(value: string): string {
   return createHash("sha256").update(value, "utf8").digest("hex");
+}
+
+/**
+ * Deriva uma subchave isolada por domínio criptográfico via HKDF-SHA256,
+ * evitando reutilizar o mesmo material de chave entre JWT e criptografia AES-GCM.
+ */
+export function derivePurposeKey(masterSecret: string, purpose: string): string {
+  const derived = hkdfSync("sha256", masterSecret, "pulsequeue-kdf-v1", purpose, 32);
+  return Buffer.from(derived).toString("hex");
 }
 
 export function generateApiKey(environment: "live" | "test" = "live"): {
@@ -105,18 +121,30 @@ export function verifyWebhookSignature(params: {
   nowSec?: number;
   toleranceSec?: number;
 }): { valid: boolean; reason?: string } {
+  if (
+    typeof params.payload !== "string" ||
+    typeof params.secret !== "string" ||
+    typeof params.signatureHeader !== "string"
+  ) {
+    return { valid: false, reason: "Parâmetros de verificação inválidos." };
+  }
+
   const nowSec = params.nowSec ?? Math.floor(Date.now() / 1000);
   const toleranceSec = params.toleranceSec ?? DEFAULT_REPLAY_WINDOW_SEC;
 
-  const segments = Object.fromEntries(
-    params.signatureHeader
-      .split(",")
-      .map((part) => part.trim().split("="))
-      .filter((pair): pair is [string, string] => pair.length === 2)
-  );
+  const segments = new Map<string, string>();
+  for (const part of params.signatureHeader.split(",")) {
+    const eqIdx = part.indexOf("=");
+    if (eqIdx === -1) continue;
+    const key = part.slice(0, eqIdx).trim();
+    const val = part.slice(eqIdx + 1).trim();
+    if (key && val) {
+      segments.set(key, val);
+    }
+  }
 
-  const rawTs = segments["t"];
-  const providedSig = segments["v1"];
+  const rawTs = segments.get("t");
+  const providedSig = segments.get("v1");
   if (!rawTs || !providedSig) {
     return { valid: false, reason: "Cabeçalho de assinatura malformado." };
   }
@@ -144,6 +172,7 @@ export interface SessionTokenPayload {
   sub: string;
   email: string;
   name: string;
+  ver?: number;
   iat: number;
   exp: number;
 }
@@ -191,6 +220,11 @@ export function verifySessionToken(
   }
 
   try {
+    const parsedHeader = JSON.parse(base64UrlDecode(header)) as { alg?: string; typ?: string };
+    if (parsedHeader.alg !== "HS256") {
+      return null;
+    }
+
     const parsed = JSON.parse(base64UrlDecode(body)) as SessionTokenPayload;
     if (!parsed.sub || !parsed.exp || parsed.exp <= nowSec) {
       return null;

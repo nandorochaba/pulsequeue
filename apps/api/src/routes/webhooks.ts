@@ -1,4 +1,4 @@
-import type { ServerEnv } from "@pulsequeue/config";
+import { resolveWebhookEncryptionKey, type ServerEnv } from "@pulsequeue/config";
 import { prisma, type Prisma } from "@pulsequeue/database";
 import {
   assertSafeOutboundUrl,
@@ -7,11 +7,14 @@ import {
   encryptSecret,
   generateWebhookSecret,
   verifyWebhookSignature,
+  verifyWebhookSignatureSchema,
 } from "@pulsequeue/shared";
 import type { FastifyInstance } from "fastify";
-import { assertProjectAccess, createAuthMiddleware } from "../lib/auth.js";
+import { assertProjectAccess, assertUuidParam, createAuthMiddleware } from "../lib/auth.js";
 import type { QueueManager } from "../lib/queue-manager.js";
 import { writeAuditLog } from "../services/audit.js";
+
+const MAX_WEBHOOK_ENDPOINTS_PER_PROJECT = 25;
 
 export async function registerWebhookRoutes(
   app: FastifyInstance,
@@ -19,6 +22,7 @@ export async function registerWebhookRoutes(
   queueManager: QueueManager
 ): Promise<void> {
   const authenticate = createAuthMiddleware(env);
+  const webhookEncKey = resolveWebhookEncryptionKey(env);
 
   app.get<{ Params: { projectId: string } }>(
     "/api/v1/projects/:projectId/webhooks",
@@ -87,13 +91,6 @@ export async function registerWebhookRoutes(
         return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Dados inválidos." });
       }
 
-      const activeCount = await prisma.webhookEndpoint.count({
-        where: { projectId: ctx.projectId, deletedAt: null },
-      });
-      if (activeCount >= 25) {
-        return reply.status(422).send({ error: "Limite máximo de 25 endpoints de webhook por projeto atingido." });
-      }
-
       if (env.NODE_ENV !== "test") {
         try {
           await assertSafeOutboundUrl(parsed.data.url);
@@ -105,28 +102,44 @@ export async function registerWebhookRoutes(
       }
 
       const { rawSecret, secretHash } = generateWebhookSecret();
-      const secretEnc = encryptSecret(rawSecret, env.JWT_SECRET);
+      const secretEnc = encryptSecret(rawSecret, webhookEncKey);
 
-      const endpoint = await prisma.webhookEndpoint.create({
-        data: {
-          projectId: ctx.projectId,
-          url: parsed.data.url,
-          description: parsed.data.description,
-          events: parsed.data.events,
-          secretHash,
-          secretEnc,
-          timeoutMs: parsed.data.timeoutMs,
-        },
-        select: {
-          id: true,
-          url: true,
-          description: true,
-          events: true,
-          isActive: true,
-          timeoutMs: true,
-          createdAt: true,
-        },
+      // Verificação de cota + criação em transação serializada por projeto (evita race condition no teto de 25)
+      const endpoint = await prisma.$transaction(async (tx) => {
+        await tx.$queryRaw`SELECT id FROM projects WHERE id = ${ctx.projectId}::uuid FOR UPDATE`;
+        const activeCount = await tx.webhookEndpoint.count({
+          where: { projectId: ctx.projectId, deletedAt: null },
+        });
+        if (activeCount >= MAX_WEBHOOK_ENDPOINTS_PER_PROJECT) {
+          return null;
+        }
+        return tx.webhookEndpoint.create({
+          data: {
+            projectId: ctx.projectId,
+            url: parsed.data.url,
+            description: parsed.data.description,
+            events: parsed.data.events,
+            secretHash,
+            secretEnc,
+            timeoutMs: parsed.data.timeoutMs,
+          },
+          select: {
+            id: true,
+            url: true,
+            description: true,
+            events: true,
+            isActive: true,
+            timeoutMs: true,
+            createdAt: true,
+          },
+        });
       });
+
+      if (!endpoint) {
+        return reply.status(422).send({
+          error: `Limite máximo de ${MAX_WEBHOOK_ENDPOINTS_PER_PROJECT} endpoints de webhook por projeto atingido.`,
+        });
+      }
 
       await writeAuditLog({
         organizationId: ctx.organizationId,
@@ -156,6 +169,7 @@ export async function registerWebhookRoutes(
         minRole: ["OWNER", "ADMIN"],
       });
       if (!ctx) return;
+      if (!assertUuidParam(reply, request.params.endpointId, "endpointId")) return;
 
       const existing = await prisma.webhookEndpoint.findFirst({
         where: { id: request.params.endpointId, projectId: ctx.projectId, deletedAt: null },
@@ -163,7 +177,7 @@ export async function registerWebhookRoutes(
       if (!existing) return reply.status(404).send({ error: "Endpoint não encontrado." });
 
       const { rawSecret, secretHash } = generateWebhookSecret();
-      const secretEnc = encryptSecret(rawSecret, env.JWT_SECRET);
+      const secretEnc = encryptSecret(rawSecret, webhookEncKey);
 
       await prisma.webhookEndpoint.update({
         where: { id: existing.id },
@@ -197,6 +211,7 @@ export async function registerWebhookRoutes(
         minRole: ["OWNER", "ADMIN"],
       });
       if (!ctx) return;
+      if (!assertUuidParam(reply, request.params.endpointId, "endpointId")) return;
 
       const updated = await prisma.webhookEndpoint.updateMany({
         where: { id: request.params.endpointId, projectId: ctx.projectId, deletedAt: null },
@@ -251,8 +266,9 @@ export async function registerWebhookRoutes(
         });
         deliveries.push(delivery);
 
+        // Enfileira exclusivamente na fila interna isolada (PQ-AUD-01 / PQ-AUD-03)
         await queueManager
-          .enqueue({
+          .enqueueInternal({
             projectId: ctx.projectId,
             queueSlug: "webhook-deliveries",
             jobDbId: delivery.id,
@@ -305,16 +321,21 @@ export async function registerWebhookRoutes(
 
   app.post(
     "/api/v1/webhooks/verify-signature",
-    { schema: { tags: ["Webhooks"], summary: "Utilitário de validação de assinatura HMAC-SHA256 e anti-replay" } },
+    {
+      config: { rateLimit: { max: 30, timeWindow: "1 minute" } },
+      schema: { tags: ["Webhooks"], summary: "Utilitário de validação de assinatura HMAC-SHA256 e anti-replay" },
+    },
     async (request, reply) => {
-      const body = request.body as { payload?: string; secret?: string; signatureHeader?: string };
-      if (!body?.payload || !body?.secret || !body?.signatureHeader) {
-        return reply.status(400).send({ error: "Informe payload, secret e signatureHeader." });
+      const parsed = verifyWebhookSignatureSchema.safeParse(request.body);
+      if (!parsed.success) {
+        return reply.status(400).send({
+          error: parsed.error.issues[0]?.message ?? "Informe payload, secret e signatureHeader válidos.",
+        });
       }
       return verifyWebhookSignature({
-        payload: body.payload,
-        secret: body.secret,
-        signatureHeader: body.signatureHeader,
+        payload: parsed.data.payload,
+        secret: parsed.data.secret,
+        signatureHeader: parsed.data.signatureHeader,
       });
     }
   );

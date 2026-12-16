@@ -1,9 +1,9 @@
 import type { ServerEnv } from "@pulsequeue/config";
 import { prisma, type Prisma } from "@pulsequeue/database";
-import { createNotificationSchema } from "@pulsequeue/shared";
+import { assertSafeOutboundUrl, createNotificationSchema } from "@pulsequeue/shared";
 import type { FastifyInstance } from "fastify";
 import { assertProjectAccess, createAuthMiddleware } from "../lib/auth.js";
-import type { QueueManager } from "../lib/queue-manager.js";
+import type { InternalQueueSlug, QueueManager } from "../lib/queue-manager.js";
 
 export async function registerNotificationRoutes(
   app: FastifyInstance,
@@ -45,6 +45,20 @@ export async function registerNotificationRoutes(
         return reply.status(400).send({ error: parsed.error.issues[0]?.message ?? "Notificação inválida." });
       }
 
+      // Validação DNS anti-SSRF já na borda da API antes de enfileirar (PQ-AUD-02)
+      if (
+        (parsed.data.channel === "WEBHOOK" || parsed.data.channel === "HTTP") &&
+        env.NODE_ENV !== "test"
+      ) {
+        try {
+          await assertSafeOutboundUrl(parsed.data.recipient);
+        } catch (err) {
+          return reply.status(400).send({
+            error: err instanceof Error ? err.message : "URL de destino bloqueada por política anti-SSRF.",
+          });
+        }
+      }
+
       const notification = await prisma.notificationEvent.create({
         data: {
           projectId: ctx.projectId,
@@ -56,15 +70,16 @@ export async function registerNotificationRoutes(
         },
       });
 
-      const queueSlug =
+      const queueSlug: InternalQueueSlug =
         parsed.data.channel === "EMAIL"
           ? "email-notifications"
           : parsed.data.channel === "WHATSAPP"
             ? "whatsapp-messages"
             : "notification-http";
 
+      // Enfileira exclusivamente na fila interna isolada (PQ-AUD-01 / PQ-AUD-03)
       await queueManager
-        .enqueue({
+        .enqueueInternal({
           projectId: ctx.projectId,
           queueSlug,
           jobDbId: notification.id,

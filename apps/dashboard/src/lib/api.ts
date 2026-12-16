@@ -86,11 +86,12 @@ export interface QueueItem {
   backoffMult: number;
   maxDelayMs: number;
   createdAt: string;
-  counts?: {
+  stats?: {
     waiting: number;
     active: number;
     completed: number;
     failed: number;
+    delayed?: number;
   };
   successRate?: number;
   lastActivityAt?: string | null;
@@ -111,7 +112,7 @@ export interface JobItem {
   queueId: string;
   name: string;
   payload: Record<string, unknown>;
-  status: "WAITING" | "ACTIVE" | "COMPLETED" | "FAILED" | "DELAYED" | "WAITING_RETRY";
+  status: "WAITING" | "ACTIVE" | "COMPLETED" | "FAILED" | "DELAYED" | "WAITING_RETRY" | "CANCELLED";
   priority: number;
   attempts: number;
   maxAttempts: number;
@@ -298,10 +299,12 @@ export const api = {
       slug: string;
       description?: string;
       concurrency: number;
-      maxAttempts: number;
-      initialDelayMs: number;
-      backoffMult: number;
-      maxDelayMs: number;
+      retryPolicy: {
+        maxAttempts: number;
+        initialDelayMs: number;
+        multiplier: number;
+        maxDelayMs: number;
+      };
     }
   ) =>
     request<{ queue: QueueItem }>(`/api/v1/projects/${projectId}/queues`, {
@@ -328,14 +331,16 @@ export const api = {
     if (params?.q) qs.set("q", params.q);
     if (params?.queueId) qs.set("queueId", params.queueId);
     const suffix = qs.toString() ? `?${qs.toString()}` : "";
-    return request<{ jobs: JobItem[]; total: number }>(`/api/v1/projects/${projectId}/jobs${suffix}`);
+    return request<{ items: JobItem[]; total: number; page: number; pageSize: number }>(
+      `/api/v1/projects/${projectId}/jobs${suffix}`
+    );
   },
   getJob: (projectId: string, jobId: string) =>
     request<{ job: JobItem }>(`/api/v1/projects/${projectId}/jobs/${jobId}`),
   createJob: (
     projectId: string,
     payload: {
-      queueSlug: string;
+      queueId: string;
       name: string;
       payload: Record<string, unknown>;
       priority: number;
@@ -382,7 +387,7 @@ export const api = {
     projectId: string,
     payload: { url: string; description?: string; events: string[]; timeoutMs: number }
   ) =>
-    request<{ endpoint: WebhookEndpointItem; secret: string }>(
+    request<{ endpoint: WebhookEndpointItem; signingSecret: string; warning?: string }>(
       `/api/v1/projects/${projectId}/webhooks`,
       {
         method: "POST",
@@ -390,7 +395,7 @@ export const api = {
       }
     ),
   rotateWebhookSecret: (projectId: string, endpointId: string) =>
-    request<{ secret: string }>(
+    request<{ ok: boolean; signingSecret: string; warning?: string }>(
       `/api/v1/projects/${projectId}/webhooks/${endpointId}/rotate-secret`,
       { method: "POST" }
     ),
@@ -518,10 +523,17 @@ export function subscribeProjectStream(
         const events = buffer.split("\n\n");
         buffer = events.pop() ?? "";
         for (const chunk of events) {
-          const dataLine = chunk
-            .split("\n")
-            .find((line) => line.startsWith("data:"));
-          if (dataLine) {
+          const lines = chunk.split("\n");
+          const eventLine = lines.find((line) => line.startsWith("event:"));
+          const eventName = eventLine ? eventLine.slice(6).trim() : "message";
+          if (eventName === "unauthorized") {
+            active = false;
+            onStateChange(false);
+            controller.abort();
+            return;
+          }
+          const dataLine = lines.find((line) => line.startsWith("data:"));
+          if (dataLine && eventName === "metrics") {
             try {
               const parsed = JSON.parse(dataLine.slice(5).trim()) as ProjectMetricsResponse;
               onMetrics(parsed);

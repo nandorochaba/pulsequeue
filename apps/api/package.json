@@ -9,18 +9,18 @@
     "typecheck": "tsc -p tsconfig.json --noEmit"
   },
   "dependencies": {
-    "@fastify/cors": "^9.0.1",
-    "@fastify/helmet": "^11.1.1",
-    "@fastify/rate-limit": "^9.1.0",
-    "@fastify/swagger": "^8.15.0",
-    "@fastify/swagger-ui": "^4.2.0",
+    "@fastify/cors": "^11.4.3",
+    "@fastify/helmet": "^13.2.1",
+    "@fastify/rate-limit": "^11.3.0",
+    "@fastify/swagger": "^9.10.0",
+    "@fastify/swagger-ui": "^6.1.5",
     "@pulsequeue/config": "*",
     "@pulsequeue/database": "*",
     "@pulsequeue/shared": "*",
-    "bullmq": "^5.34.0",
-    "fastify": "^4.29.1",
+    "bullmq": "^6.7.15",
+    "fastify": "^5.12.10",
     "ioredis": "^5.4.2",
-    "zod": "^3.24.2"
+    "zod": "^4.6.7"
   },
   "devDependencies": {
     "tsx": "^4.19.2"

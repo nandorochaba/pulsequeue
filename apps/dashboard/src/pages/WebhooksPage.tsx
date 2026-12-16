@@ -47,7 +47,7 @@ export function WebhooksPage({ projectId }: WebhooksPageProps) {
     onSuccess: (res) => {
       void qc.invalidateQueries({ queryKey: ["webhooks", projectId] });
       setShowCreate(false);
-      setRevealedSecret(res.secret);
+      setRevealedSecret(res.signingSecret);
       setFormError(null);
     },
     onError: (err) => setFormError(err instanceof ApiError ? err.message : "Erro ao criar endpoint."),
@@ -55,7 +55,7 @@ export function WebhooksPage({ projectId }: WebhooksPageProps) {
 
   const rotateMutation = useMutation({
     mutationFn: (endpointId: string) => api.rotateWebhookSecret(projectId, endpointId),
-    onSuccess: (res) => setRevealedSecret(res.secret),
+    onSuccess: (res) => setRevealedSecret(res.signingSecret),
   });
 
   const deleteMutation = useMutation({
@@ -305,7 +305,7 @@ export function WebhooksPage({ projectId }: WebhooksPageProps) {
                   <input
                     type="number"
                     min={1000}
-                    max={30000}
+                    max={15000}
                     value={timeoutMs}
                     onChange={(e) => setTimeoutMs(Number(e.target.value))}
                     className="w-full px-3 py-2 border border-slate-200 rounded-lg"

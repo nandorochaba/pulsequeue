@@ -10,6 +10,8 @@ export interface AuthenticatedContext {
   userId?: string;
   email?: string;
   name?: string;
+  tokenVersion?: number;
+  rawToken?: string;
   apiKeyId?: string;
   projectId?: string;
   scopes?: string[];
@@ -21,7 +23,24 @@ declare module "fastify" {
   }
 }
 
-const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+export const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+
+export function isValidUuid(value: string | undefined | null): value is string {
+  return typeof value === "string" && UUID_REGEX.test(value);
+}
+
+export function assertUuidParam(
+  reply: FastifyReply,
+  value: string | undefined | null,
+  label = "identificador"
+): value is string {
+  if (!isValidUuid(value)) {
+    reply.status(400).send({ error: `Formato de ${label} inválido (UUID esperado).` });
+    return false;
+  }
+  return true;
+}
+
 const revokedTokens = new Map<string, number>();
 const apiKeyWindows = new Map<string, { count: number; resetAt: number }>();
 const loginFailures = new Map<string, { count: number; blockedUntil: number; windowResetAt: number }>();
@@ -31,6 +50,26 @@ const MAX_LOGIN_FAILURES = 5;
 const LOGIN_WINDOW_MS = 15 * 60_000;
 const LOGIN_LOCKOUT_MS = 15 * 60_000;
 const PASSWORD_RESET_TTL_SEC = 15 * 60;
+
+// Scripts Lua atômicos para evitar janelas TOCTOU ou chaves órfãs sem TTL no Redis
+const INCR_WINDOW_LUA = `
+local c = redis.call("INCR", KEYS[1])
+if c == 1 then
+  redis.call("PEXPIRE", KEYS[1], tonumber(ARGV[1]))
+end
+return c
+`;
+
+const RECORD_LOGIN_FAILURE_LUA = `
+local c = redis.call("INCR", KEYS[1])
+if c == 1 then
+  redis.call("PEXPIRE", KEYS[1], tonumber(ARGV[1]))
+end
+if c >= tonumber(ARGV[2]) then
+  redis.call("SET", KEYS[2], "1", "PX", tonumber(ARGV[3]))
+end
+return c
+`;
 
 let authRedis: Redis | null = null;
 
@@ -53,7 +92,6 @@ export function revokeSessionToken(token: string, expUnixSec?: number): void {
 
   revokedTokens.set(hash, expiresAt);
 
-  // Limpeza oportunista de tokens já expirados para evitar crescimento ilimitado em memória
   if (revokedTokens.size > 500) {
     for (const [h, exp] of revokedTokens.entries()) {
       if (exp <= now) revokedTokens.delete(h);
@@ -108,6 +146,10 @@ export async function issuePasswordResetToken(userId: string): Promise<string> {
   return rawToken;
 }
 
+/**
+ * Consome token de reset de senha de forma atômica (GETDEL no Redis),
+ * eliminando janela TOCTOU sob requisições concorrentes (PQ-AUD-07).
+ */
 export async function consumePasswordResetToken(rawToken: string): Promise<string | null> {
   const tokenHash = sha256Hex(rawToken.trim());
   const now = Date.now();
@@ -116,14 +158,14 @@ export async function consumePasswordResetToken(rawToken: string): Promise<strin
   if (redis) {
     try {
       const key = `pq:auth:pwdreset:${tokenHash}`;
-      const userId = await redis.get(key);
+      const userId = await redis.getdel(key);
+      passwordResetTokens.delete(tokenHash);
       if (userId) {
-        await redis.del(key);
-        passwordResetTokens.delete(tokenHash);
         return userId;
       }
+      return null;
     } catch {
-      // Fallback para mapa local
+      // Fallback para mapa local se Redis indisponível
     }
   }
 
@@ -169,7 +211,7 @@ export async function checkLoginAllowedAsync(
   return { allowed: true };
 }
 
-export function recordLoginFailure(identityKey: string): void {
+export function recordLoginFailure(identityKey: string): Promise<void> {
   const now = Date.now();
   const entry = loginFailures.get(identityKey);
   if (!entry || entry.windowResetAt <= now) {
@@ -186,20 +228,25 @@ export function recordLoginFailure(identityKey: string): void {
   }
 
   const redis = getReadyRedis();
-  if (redis) {
-    const hash = sha256Hex(identityKey);
-    const failKey = `pq:auth:fail:${hash}`;
-    const lockKey = `pq:auth:lockout:${hash}`;
-    void redis
-      .incr(failKey)
-      .then(async (count) => {
-        if (count === 1) await redis.pexpire(failKey, LOGIN_WINDOW_MS);
-        if (count >= MAX_LOGIN_FAILURES) {
-          await redis.set(lockKey, "1", "PX", LOGIN_LOCKOUT_MS);
-        }
-      })
-      .catch(() => {});
+  if (!redis) {
+    return Promise.resolve();
   }
+
+  const hash = sha256Hex(identityKey);
+  const failKey = `pq:auth:fail:${hash}`;
+  const lockKey = `pq:auth:lockout:${hash}`;
+  return redis
+    .eval(
+      RECORD_LOGIN_FAILURE_LUA,
+      2,
+      failKey,
+      lockKey,
+      String(LOGIN_WINDOW_MS),
+      String(MAX_LOGIN_FAILURES),
+      String(LOGIN_LOCKOUT_MS)
+    )
+    .then(() => undefined)
+    .catch(() => undefined);
 }
 
 export function clearLoginFailures(identityKey: string): void {
@@ -216,8 +263,7 @@ async function checkApiKeyRateLimitAsync(apiKeyId: string, maxPerMinute: number)
   if (redis) {
     try {
       const key = `pq:auth:apikey_rl:${apiKeyId}`;
-      const count = await redis.incr(key);
-      if (count === 1) await redis.expire(key, 60);
+      const count = Number(await redis.eval(INCR_WINDOW_LUA, 1, key, "60000"));
       return count <= maxPerMinute;
     } catch {
       // Fallback para mapa em memória
@@ -253,11 +299,21 @@ export function createAuthMiddleware(env: ServerEnv) {
           scopes: true,
           rateLimit: true,
           revokedAt: true,
-          project: { select: { deletedAt: true } },
+          project: {
+            select: {
+              deletedAt: true,
+              organization: { select: { deletedAt: true } },
+            },
+          },
         },
       });
 
-      if (!keyRecord || keyRecord.revokedAt || keyRecord.project.deletedAt) {
+      if (
+        !keyRecord ||
+        keyRecord.revokedAt ||
+        keyRecord.project.deletedAt ||
+        keyRecord.project.organization.deletedAt
+      ) {
         return reply.status(401).send({ error: "API Key inválida ou revogada." });
       }
 
@@ -305,10 +361,13 @@ export function createAuthMiddleware(env: ServerEnv) {
     if (env.NODE_ENV !== "test") {
       const activeUser = await prisma.user.findFirst({
         where: { id: payload.sub, deletedAt: null, isActive: true },
-        select: { id: true },
+        select: { id: true, tokenVersion: true },
       });
       if (!activeUser) {
         return reply.status(401).send({ error: "Conta inativa ou removida." });
+      }
+      if (payload.ver !== undefined && activeUser.tokenVersion !== payload.ver) {
+        return reply.status(401).send({ error: "Sessão invalidada após alteração de credenciais." });
       }
     }
 
@@ -317,8 +376,73 @@ export function createAuthMiddleware(env: ServerEnv) {
       userId: payload.sub,
       email: payload.email,
       name: payload.name,
+      tokenVersion: payload.ver,
+      rawToken,
     };
   };
+}
+
+/**
+ * Revalida periodicamente uma conexão de longa duração (ex.: stream SSE) para
+ * encerrar imediatamente caso o JWT expire/seja revogado, a API Key seja revogada,
+ * o membro seja removido ou o projeto seja excluído (PQ-AUD-06).
+ */
+export async function verifyActiveStreamAccess(
+  auth: AuthenticatedContext,
+  projectId: string,
+  env: ServerEnv
+): Promise<boolean> {
+  if (auth.kind === "api_key") {
+    if (!auth.apiKeyId) return false;
+    const key = await prisma.apiKey.findUnique({
+      where: { id: auth.apiKeyId },
+      select: {
+        revokedAt: true,
+        projectId: true,
+        project: { select: { deletedAt: true, organization: { select: { deletedAt: true } } } },
+      },
+    });
+    return Boolean(
+      key &&
+        !key.revokedAt &&
+        key.projectId === projectId &&
+        !key.project.deletedAt &&
+        !key.project.organization.deletedAt
+    );
+  }
+
+  if (!auth.rawToken || !auth.userId) return false;
+  if (await isSessionTokenRevokedAsync(auth.rawToken)) return false;
+
+  const payload = verifySessionToken(auth.rawToken, env.JWT_SECRET);
+  if (!payload) return false;
+
+  if (env.NODE_ENV === "test") return true;
+
+  const [user, project] = await Promise.all([
+    prisma.user.findFirst({
+      where: { id: auth.userId, deletedAt: null, isActive: true },
+      select: { id: true, tokenVersion: true },
+    }),
+    prisma.project.findFirst({
+      where: { id: projectId, deletedAt: null, organization: { deletedAt: null } },
+      select: { organizationId: true },
+    }),
+  ]);
+
+  if (!user || !project) return false;
+  if (payload.ver !== undefined && user.tokenVersion !== payload.ver) return false;
+
+  const membership = await prisma.organizationMember.findUnique({
+    where: {
+      organizationId_userId: {
+        organizationId: project.organizationId,
+        userId: auth.userId,
+      },
+    },
+    select: { id: true },
+  });
+  return Boolean(membership);
 }
 
 export async function assertProjectAccess(
@@ -339,7 +463,7 @@ export async function assertProjectAccess(
   }
 
   const project = await prisma.project.findFirst({
-    where: { id: projectId, deletedAt: null },
+    where: { id: projectId, deletedAt: null, organization: { deletedAt: null } },
     select: { id: true, organizationId: true },
   });
 
@@ -349,7 +473,6 @@ export async function assertProjectAccess(
   }
 
   if (auth.kind === "api_key") {
-    // Rotas que exigem papel administrativo (minRole) sem declarar escopo de API Key são restritas a usuários
     if (!options?.requiredScope && options?.minRole) {
       reply.status(403).send({ error: "Operação restrita a usuários autenticados." });
       return null;

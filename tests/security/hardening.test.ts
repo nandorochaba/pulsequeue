@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from "vitest";
-import { loadServerEnv } from "@pulsequeue/config";
+import { loadServerEnv, resolveWebhookEncryptionKey } from "@pulsequeue/config";
 import {
   assertSafeOutboundUrl,
+  assertSyntacticallySafeWebhookUrl,
+  createNotificationSchema,
+  DUMMY_PASSWORD_HASH,
   enqueueJobSchema,
   isPrivateOrReservedIp,
   readBoundedResponseText,
@@ -10,8 +13,11 @@ import {
   sanitizeCorrelationId,
   signSessionToken,
   validateSafeJsonPayload,
+  verifyPassword,
+  verifySessionToken,
 } from "@pulsequeue/shared";
 import { buildApiServer } from "../../apps/api/src/server.js";
+import { QueueManager } from "../../apps/api/src/lib/queue-manager.js";
 import {
   checkLoginAllowed,
   clearLoginFailures,
@@ -22,7 +28,8 @@ import {
   revokeSessionToken,
 } from "../../apps/api/src/lib/auth.js";
 import { deliverWebhook } from "../../apps/worker/src/adapters/webhook-adapter.js";
-import { HttpNotificationAdapter } from "../../apps/worker/src/adapters/email-adapter.js";
+import { HttpNotificationAdapter, SmtpEmailAdapter } from "../../apps/worker/src/adapters/email-adapter.js";
+import { processQueueJob, type ProcessorDeps } from "../../apps/worker/src/processor.js";
 
 describe("Regressão de Segurança — Hardening PulseQueue", () => {
   describe("PQ-SEC-001: Proteção contra SSRF em Webhooks e Notificações HTTP", () => {
@@ -279,6 +286,245 @@ describe("Regressão de Segurança — Hardening PulseQueue", () => {
       expect(badTokenRes.statusCode).toBe(400);
 
       await app.close();
+    });
+  });
+
+  describe("Auditoria Fase 3 (Claude-BugHunter) — PQ-AUD-01 a PQ-AUD-09", () => {
+    it("PQ-AUD-01: bloqueia prefixos internos webhook:/notify: no enqueueJobSchema e isola processQueueJob", async () => {
+      expect(
+        enqueueJobSchema.safeParse({
+          queueId: "11111111-1111-4111-8111-111111111111",
+          name: "webhook:payment.confirmed",
+          payload: { endpointId: "22222222-2222-4222-8222-222222222222" },
+        }).success
+      ).toBe(false);
+
+      expect(
+        enqueueJobSchema.safeParse({
+          queueId: "11111111-1111-4111-8111-111111111111",
+          name: "NOTIFY:http",
+          payload: { recipient: "https://example.com" },
+        }).success
+      ).toBe(false);
+
+      const deliverSpy = vi.fn();
+      const mockDb = {
+        job: {
+          findUnique: vi.fn().mockResolvedValue(null),
+          update: vi.fn(),
+        },
+        webhookDelivery: {
+          findFirst: vi.fn().mockResolvedValue(null),
+          update: vi.fn(),
+        },
+        notificationEvent: {
+          findFirst: vi.fn().mockResolvedValue(null),
+          updateMany: vi.fn(),
+        },
+      };
+
+      const deps: ProcessorDeps = {
+        db: mockDb as unknown as ProcessorDeps["db"],
+        jwtSecret: "secret-32-chars-minimum-for-worker-test",
+        deliverWebhookFn: deliverSpy,
+        emailAdapter: new SmtpEmailAdapter({ from: "noreply@pulsequeue.local" }),
+        httpAdapter: new HttpNotificationAdapter(),
+      };
+
+      // Mesmo recebendo nome "webhook:..." em fila padrão, nunca dispara handleWebhookJob
+      const standardResult = await processQueueJob(
+        {
+          id: "bull-forge-1",
+          name: "webhook:payment.confirmed",
+          attemptsMade: 0,
+          data: {
+            projectId: "proj-atacante",
+            payload: { endpointId: "endpoint-vitima", deliveryId: "del-vitima" },
+          },
+        },
+        deps,
+        "standard"
+      );
+      expect(standardResult.status).toBe("ok");
+      expect(deliverSpy).not.toHaveBeenCalled();
+      expect(mockDb.webhookDelivery.findFirst).not.toHaveBeenCalled();
+
+      // Mesmo no modo webhook, se delivery/endpoint não pertencer ao projectId, aborta
+      const crossTenantWebhook = await processQueueJob(
+        {
+          id: "bull-wh-cross",
+          name: "webhook:payment.confirmed",
+          attemptsMade: 0,
+          data: {
+            projectId: "proj-atacante",
+            payload: { endpointId: "endpoint-vitima", deliveryId: "del-vitima" },
+          },
+        },
+        deps,
+        "webhook"
+      );
+      expect(crossTenantWebhook).toEqual({ skipped: true, reason: "delivery_not_found_in_project" });
+      expect(deliverSpy).not.toHaveBeenCalled();
+
+      // No modo notification, se notificationId não pertencer ao projectId, aborta
+      const crossTenantNotif = await processQueueJob(
+        {
+          id: "bull-notif-cross",
+          name: "notify:http",
+          attemptsMade: 0,
+          data: {
+            projectId: "proj-atacante",
+            payload: { notificationId: "notif-vitima" },
+          },
+        },
+        deps,
+        "notification"
+      );
+      expect(crossTenantNotif).toEqual({ skipped: true, reason: "notification_not_found_in_project" });
+      expect(mockDb.notificationEvent.updateMany).not.toHaveBeenCalled();
+    });
+
+    it("PQ-AUD-02: bloqueia faixas IPv6 NAT64/6to4/Teredo/Site-local, portas 8080/8443 e SSRF no schema de notificações", () => {
+      const blockedIpv6 = [
+        "64:ff9b::169.254.169.254",
+        "64:ff9b:1::127.0.0.1",
+        "::ffff:0:127.0.0.1",
+        "2002:7f00:0001::1",
+        "2001:0000:4136:e378:8000:63bf:3fff:fdd2",
+        "fec0::1",
+        "100::1",
+        "::127.0.0.1",
+        "0:0:0:0:0:0:0:1",
+        "::ffff:7f00:1",
+      ];
+      for (const ip of blockedIpv6) {
+        expect(isPrivateOrReservedIp(ip)).toBe(true);
+      }
+      expect(isPrivateOrReservedIp("2606:2800:220:1:248:1893:25c8:1946")).toBe(false);
+
+      expect(() => assertSyntacticallySafeWebhookUrl("http://example.com:8080/hook")).toThrow();
+      expect(() => assertSyntacticallySafeWebhookUrl("https://example.com:8443/hook")).toThrow();
+      expect(() => assertSyntacticallySafeWebhookUrl("https://example.com/hook")).not.toThrow();
+
+      expect(
+        createNotificationSchema.safeParse({
+          channel: "HTTP",
+          recipient: "http://169.254.169.254/latest/meta-data/",
+          payload: { ok: true },
+        }).success
+      ).toBe(false);
+
+      expect(
+        createNotificationSchema.safeParse({
+          channel: "EMAIL",
+          recipient: "nao-e-um-email",
+          payload: { ok: true },
+        }).success
+      ).toBe(false);
+    });
+
+    it("PQ-AUD-03: isola namespaces de filas de usuário e internas usando UUID completo no QueueManager", () => {
+      const qm = new QueueManager(loadServerEnv({ NODE_ENV: "test" }));
+      const projA = "aaaaaaaa-1111-4111-8111-111111111111";
+      const projB = "aaaaaaaa-2222-4222-8222-222222222222";
+
+      const userKeyA = qm.buildQueueKey(projA, "email-notifications");
+      const userKeyB = qm.buildQueueKey(projB, "email-notifications");
+      const sysKeyA = qm.buildInternalQueueKey(projA, "email-notifications");
+
+      expect(userKeyA).not.toBe(userKeyB);
+      expect(userKeyA).not.toBe(sysKeyA);
+      expect(userKeyA).toContain(projA);
+      expect(sysKeyA.startsWith("pq_sys_")).toBe(true);
+    });
+
+    it("PQ-AUD-04 & PQ-AUD-09: oculta Swagger e remove unsafe-inline em produção e valida tipos em verify-signature", async () => {
+      const prodApp = await buildApiServer(
+        loadServerEnv({
+          NODE_ENV: "production",
+          JWT_SECRET: "a".repeat(48),
+          TRUST_PROXY: "1",
+          WEBHOOK_ENCRYPTION_KEY: "",
+          REDIS_PORT: "6399",
+        })
+      );
+
+      const docsRes = await prodApp.inject({ method: "GET", url: "/docs/json" });
+      expect(docsRes.statusCode).toBe(404);
+
+      const infoRes = await prodApp.inject({ method: "GET", url: "/api/v1/info" });
+      expect(infoRes.statusCode).toBe(200);
+      expect(String(infoRes.headers["content-security-policy"] ?? "")).not.toContain("'unsafe-inline'");
+
+      const badVerify = await prodApp.inject({
+        method: "POST",
+        url: "/api/v1/webhooks/verify-signature",
+        payload: { payload: "ok", secret: { obj: true }, signatureHeader: 12345 },
+      });
+      expect(badVerify.statusCode).toBe(400);
+
+      await prodApp.close();
+    });
+
+    it("PQ-AUD-07: inclui tokenVersion no JWT, deriva chave HKDF separada e possui hash dummy válido", () => {
+      const secret = "jwt-secret-with-more-than-32-characters-2026";
+      const token = signSessionToken(
+        { sub: "u-1", email: "u@exemplo.com", name: "User", ver: 3 },
+        secret,
+        1
+      );
+      const decoded = verifySessionToken(token, secret);
+      expect(decoded?.ver).toBe(3);
+
+      const derived = resolveWebhookEncryptionKey({ JWT_SECRET: secret, WEBHOOK_ENCRYPTION_KEY: undefined });
+      expect(derived).not.toBe(secret);
+      expect(derived.length).toBe(64);
+
+      const dedicated = "z".repeat(40);
+      expect(resolveWebhookEncryptionKey({ JWT_SECRET: secret, WEBHOOK_ENCRYPTION_KEY: dedicated })).toBe(
+        dedicated
+      );
+
+      expect(verifyPassword("qualquer-senha-errada", DUMMY_PASSWORD_HASH)).toBe(false);
+    });
+
+    it("PQ-AUD-08: worker respeita status CANCELLED e não executa job cancelado", async () => {
+      const mockDb = {
+        job: {
+          findUnique: vi.fn().mockResolvedValue({
+            id: "job-cancelled-1",
+            queueId: "q-1",
+            name: "send-email",
+            payload: {},
+            status: "CANCELLED",
+            maxAttempts: 3,
+            queue: { id: "q-1", projectId: "proj-1", deletedAt: null },
+          }),
+          update: vi.fn(),
+        },
+      };
+
+      const deps: ProcessorDeps = {
+        db: mockDb as unknown as ProcessorDeps["db"],
+        jwtSecret: "secret-32-chars-minimum-for-worker-test",
+        deliverWebhookFn: deliverWebhook,
+        emailAdapter: new SmtpEmailAdapter({ from: "noreply@pulsequeue.local" }),
+        httpAdapter: new HttpNotificationAdapter(),
+      };
+
+      const res = await processQueueJob(
+        {
+          id: "bull-cancel-1",
+          name: "send-email",
+          attemptsMade: 0,
+          data: { jobDbId: "job-cancelled-1", projectId: "proj-1", payload: {} },
+        },
+        deps,
+        "standard"
+      );
+
+      expect(res).toEqual({ skipped: true, reason: "job_cancelled" });
+      expect(mockDb.job.update).not.toHaveBeenCalled();
     });
   });
 });

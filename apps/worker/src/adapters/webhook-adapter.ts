@@ -1,6 +1,7 @@
 import {
   assertSafeOutboundUrl,
   readBoundedResponseText,
+  safePinnedHttpRequest,
   signWebhookPayload,
 } from "@pulsequeue/shared";
 
@@ -34,7 +35,7 @@ export type DnsLookupLike = (hostname: string) => Promise<Array<{ address: strin
 
 export async function deliverWebhook(
   req: WebhookDeliveryRequest,
-  fetchImpl: FetchLike = fetch,
+  fetchImpl?: FetchLike,
   dnsLookupFn?: DnsLookupLike
 ): Promise<WebhookDeliveryResult> {
   const startedAt = Date.now();
@@ -54,7 +55,67 @@ export async function deliverWebhook(
     "X-Correlation-Id": req.correlationId,
   };
 
-  // Proteção anti-SSRF antes de qualquer conexão externa (protocolo, IP privado/reservado e DNS)
+  const boundedTimeoutMs = Math.min(Math.max(500, req.timeoutMs), 15_000);
+  const requestHeaders = {
+    "Content-Type": "application/json",
+    "User-Agent": "PulseQueue-Webhook/1.0",
+    ...headersSent,
+  };
+
+  // Caminho padrão de produção: transporte HTTP/HTTPS nativo com IP pinning no socket
+  // (elimina janela TOCTOU de DNS Rebinding e bloqueia redirecionamentos).
+  if (!fetchImpl) {
+    try {
+      const pinnedRes = await safePinnedHttpRequest({
+        url: req.url,
+        method: "POST",
+        headers: requestHeaders,
+        body: bodyString,
+        timeoutMs: boundedTimeoutMs,
+        maxResponseBytes: 65_536,
+        dnsLookupFn,
+      });
+
+      const durationMs = Date.now() - startedAt;
+      if (pinnedRes.status >= 300 && pinnedRes.status < 400) {
+        return {
+          ok: false,
+          httpStatus: pinnedRes.status,
+          responseBody: null,
+          durationMs,
+          errorMessage: `Redirecionamento HTTP ${pinnedRes.status} bloqueado por política anti-SSRF.`,
+          headersSent,
+        };
+      }
+
+      const ok = pinnedRes.status >= 200 && pinnedRes.status < 300;
+      return {
+        ok,
+        httpStatus: pinnedRes.status,
+        responseBody: pinnedRes.bodyText.slice(0, 512),
+        durationMs,
+        errorMessage: ok ? null : `HTTP ${pinnedRes.status}`,
+        headersSent,
+      };
+    } catch (err) {
+      const durationMs = Date.now() - startedAt;
+      const isTimeout = err instanceof Error && err.name === "AbortError";
+      return {
+        ok: false,
+        httpStatus: null,
+        responseBody: null,
+        durationMs,
+        errorMessage: isTimeout
+          ? `Timeout após ${boundedTimeoutMs}ms`
+          : err instanceof Error
+            ? err.message
+            : "Erro de rede ao entregar webhook",
+        headersSent,
+      };
+    }
+  }
+
+  // Caminho com fetchImpl injetado (testes unitários): valida SSRF antes de invocar o mock
   try {
     await assertSafeOutboundUrl(req.url, { dnsLookupFn });
   } catch (ssrfErr) {
@@ -69,18 +130,13 @@ export async function deliverWebhook(
     };
   }
 
-  const boundedTimeoutMs = Math.min(Math.max(500, req.timeoutMs), 15_000);
   const controller = new AbortController();
   const timer = setTimeout(() => controller.abort(), boundedTimeoutMs);
 
   try {
     const response = await fetchImpl(req.url, {
       method: "POST",
-      headers: {
-        "Content-Type": "application/json",
-        "User-Agent": "PulseQueue-Webhook/1.0",
-        ...headersSent,
-      },
+      headers: requestHeaders,
       body: bodyString,
       redirect: "manual",
       signal: controller.signal,
@@ -104,7 +160,7 @@ export async function deliverWebhook(
     return {
       ok,
       httpStatus: response.status,
-      responseBody: rawText.slice(0, 2000),
+      responseBody: rawText.slice(0, 512),
       durationMs,
       errorMessage: ok ? null : `HTTP ${response.status}`,
       headersSent,

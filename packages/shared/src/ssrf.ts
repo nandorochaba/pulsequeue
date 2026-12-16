@@ -1,4 +1,6 @@
 import { lookup } from "node:dns/promises";
+import http from "node:http";
+import https from "node:https";
 import net from "node:net";
 
 const BLOCKED_HOSTNAMES = new Set([
@@ -21,7 +23,7 @@ const BLOCKED_HOSTNAME_SUFFIXES = [
   ".svc.cluster.local",
 ];
 
-const ALLOWED_PORTS = new Set([80, 443, 8080, 8443]);
+const ALLOWED_PORTS = new Set([80, 443]);
 
 function ipv4ToInt(ip: string): number {
   const parts = ip.split(".").map(Number);
@@ -38,12 +40,68 @@ function inCidr4(ipInt: number, baseIp: string, prefix: number): boolean {
   return (ipInt & mask) === (baseInt & mask);
 }
 
+function expandIpv6ToBigInt(ipRaw: string): bigint | null {
+  let normalized = ipRaw.trim().toLowerCase().replace(/^\[|\]$/g, "");
+  // Remove zone index (ex.: fe80::1%eth0)
+  const zoneIdx = normalized.indexOf("%");
+  if (zoneIdx !== -1) {
+    normalized = normalized.slice(0, zoneIdx);
+  }
+
+  // Converte sufixo IPv4 embutido (ex.: ::ffff:127.0.0.1 ou 64:ff9b::169.254.169.254)
+  const lastColon = normalized.lastIndexOf(":");
+  if (lastColon !== -1 && normalized.slice(lastColon + 1).includes(".")) {
+    const v4Int = ipv4ToInt(normalized.slice(lastColon + 1));
+    if (v4Int < 0) return null;
+    const hi = ((v4Int >>> 16) & 0xffff).toString(16);
+    const lo = (v4Int & 0xffff).toString(16);
+    normalized = `${normalized.slice(0, lastColon)}:${hi}:${lo}`;
+  }
+
+  const halves = normalized.split("::");
+  if (halves.length > 2) return null;
+
+  const left = halves[0] ? halves[0].split(":") : [];
+  const right = halves.length === 2 && halves[1] ? halves[1].split(":") : [];
+  const missing = halves.length === 2 ? 8 - (left.length + right.length) : 0;
+  if (missing < 0) return null;
+
+  const groups =
+    halves.length === 2 ? [...left, ...Array<string>(missing).fill("0"), ...right] : left;
+  if (groups.length !== 8) return null;
+
+  let acc = 0n;
+  for (const g of groups) {
+    if (!/^[0-9a-f]{1,4}$/.test(g)) return null;
+    acc = (acc << 16n) + BigInt(parseInt(g, 16));
+  }
+  return acc;
+}
+
+function inCidr6(ipVal: bigint, baseIp: string, prefix: number): boolean {
+  const baseVal = expandIpv6ToBigInt(baseIp);
+  if (baseVal === null) return true;
+  if (prefix === 0) return true;
+  const shift = BigInt(128 - prefix);
+  return (ipVal >> shift) === (baseVal >> shift);
+}
+
+function intToIpv4(num: number): string {
+  return [
+    (num >>> 24) & 0xff,
+    (num >>> 16) & 0xff,
+    (num >>> 8) & 0xff,
+    num & 0xff,
+  ].join(".");
+}
+
 export function isPrivateOrReservedIp(ipRaw: string): boolean {
   const ip = ipRaw.trim().toLowerCase().replace(/^\[|\]$/g, "");
-  const version = net.isIP(ip);
+  const cleanIp = ip.includes("%") ? ip.slice(0, ip.indexOf("%")) : ip;
+  const version = net.isIP(cleanIp);
 
   if (version === 4) {
-    const num = ipv4ToInt(ip);
+    const num = ipv4ToInt(cleanIp);
     const reservedRanges: Array<[string, number]> = [
       ["0.0.0.0", 8],          // "This network"
       ["10.0.0.0", 8],         // RFC1918
@@ -64,21 +122,33 @@ export function isPrivateOrReservedIp(ipRaw: string): boolean {
   }
 
   if (version === 6) {
-    // IPv4-mapped IPv6 (ex.: ::ffff:127.0.0.1 ou ::ffff:169.254.169.254)
-    if (ip.startsWith("::ffff:")) {
-      const mapped = ip.slice(7);
-      if (net.isIP(mapped) === 4) {
-        return isPrivateOrReservedIp(mapped);
-      }
-      return true;
+    const val = expandIpv6ToBigInt(cleanIp);
+    if (val === null) return true;
+
+    // IPv4-mapped (::ffff:0:0/96): valida os 32 bits inferiores contra todas as faixas IPv4
+    if (inCidr6(val, "::ffff:0:0", 96)) {
+      const embeddedV4 = intToIpv4(Number(val & 0xffffffffn));
+      return isPrivateOrReservedIp(embeddedV4);
     }
 
-    if (ip === "::" || ip === "::1") return true;
-    if (ip.startsWith("fc") || ip.startsWith("fd")) return true; // Unique local (fc00::/7)
-    if (/^fe[89ab]/.test(ip)) return true; // Link-local (fe80::/10)
-    if (ip.startsWith("ff")) return true; // Multicast (ff00::/8)
-    if (ip.startsWith("2001:db8:")) return true; // Documentation
-    return false;
+    const reservedV6Ranges: Array<[string, number]> = [
+      ["::", 96],              // Unspecified, ::1 loopback e IPv4-compatible deprecated
+      ["::ffff:0:0:0", 96],    // IPv4-translated (RFC 2765)
+      ["64:ff9b::", 96],       // NAT64 well-known prefix (RFC 6052)
+      ["64:ff9b:1::", 48],     // NAT64 local-use prefix (RFC 8215)
+      ["100::", 64],           // Discard-Only (RFC 6666)
+      ["2001::", 32],          // Teredo tunneling
+      ["2001:10::", 28],       // ORCHID
+      ["2001:20::", 28],       // ORCHIDv2
+      ["2001:db8::", 32],      // Documentation
+      ["2002::", 16],          // 6to4 tunneling (pode embutir IPv4 privado)
+      ["fc00::", 7],           // Unique Local Address (ULA)
+      ["fe80::", 10],          // Link-Local
+      ["fec0::", 10],          // Site-Local (deprecated)
+      ["ff00::", 8],           // Multicast
+    ];
+
+    return reservedV6Ranges.some(([base, prefix]) => inCidr6(val, base, prefix));
   }
 
   // Se não é um IP reconhecido, bloqueia por segurança
@@ -90,7 +160,10 @@ export interface SafeUrlValidationOptions {
   dnsLookupFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
 }
 
-export function assertSyntacticallySafeWebhookUrl(rawUrl: string): URL {
+export function assertSyntacticallySafeWebhookUrl(
+  rawUrl: string,
+  options: { allowCustomPorts?: boolean } = {}
+): URL {
   let parsed: URL;
   try {
     parsed = new URL(rawUrl);
@@ -123,7 +196,7 @@ export function assertSyntacticallySafeWebhookUrl(rawUrl: string): URL {
   }
 
   const port = parsed.port ? Number(parsed.port) : parsed.protocol === "https:" ? 443 : 80;
-  if (!ALLOWED_PORTS.has(port)) {
+  if (!options.allowCustomPorts && !ALLOWED_PORTS.has(port)) {
     throw new Error(`Porta ${port} não permitida para entrega de webhooks.`);
   }
 
@@ -133,15 +206,21 @@ export function assertSyntacticallySafeWebhookUrl(rawUrl: string): URL {
 export async function assertSafeOutboundUrl(
   rawUrl: string,
   options: SafeUrlValidationOptions = {}
-): Promise<{ url: URL; resolvedAddresses: string[] }> {
-  const parsed = assertSyntacticallySafeWebhookUrl(rawUrl);
+): Promise<{ url: URL; resolvedAddresses: Array<{ address: string; family: 4 | 6 }> }> {
+  const parsed = assertSyntacticallySafeWebhookUrl(rawUrl, {
+    allowCustomPorts: options.allowCustomPorts,
+  });
   const host = parsed.hostname.toLowerCase().replace(/^\[|\]$/g, "");
 
-  if (net.isIP(host) !== 0) {
+  const directVersion = net.isIP(host);
+  if (directVersion !== 0) {
     if (isPrivateOrReservedIp(host)) {
       throw new Error("Endereço IP bloqueado por política anti-SSRF.");
     }
-    return { url: parsed, resolvedAddresses: [host] };
+    return {
+      url: parsed,
+      resolvedAddresses: [{ address: host, family: directVersion as 4 | 6 }],
+    };
   }
 
   const resolver =
@@ -159,17 +238,175 @@ export async function assertSafeOutboundUrl(
     throw new Error("Nenhum endereço IP resolvido para o endpoint de destino.");
   }
 
-  const addresses: string[] = [];
+  const addresses: Array<{ address: string; family: 4 | 6 }> = [];
   for (const record of records) {
     if (isPrivateOrReservedIp(record.address)) {
       throw new Error(
         `Resolução DNS retornou endereço privado ou reservado (${record.address}), bloqueado por proteção anti-SSRF.`
       );
     }
-    addresses.push(record.address);
+    const family = net.isIP(record.address);
+    if (family !== 4 && family !== 6) {
+      throw new Error("Endereço IP inválido retornado na resolução DNS.");
+    }
+    addresses.push({ address: record.address, family });
   }
 
   return { url: parsed, resolvedAddresses: addresses };
+}
+
+export interface PinnedHttpRequestInput {
+  url: string;
+  method?: string;
+  headers?: Record<string, string>;
+  body?: string;
+  timeoutMs?: number;
+  maxResponseBytes?: number;
+  dnsLookupFn?: (hostname: string) => Promise<Array<{ address: string; family: number }>>;
+}
+
+export interface PinnedHttpResponse {
+  status: number;
+  headers: Record<string, string | string[] | undefined>;
+  bodyText: string;
+}
+
+/**
+ * Executa requisição HTTP/HTTPS fixando (IP pinning) no socket TCP o endereço
+ * já validado por assertSafeOutboundUrl, eliminando DNS Rebinding (TOCTOU) e
+ * bloqueando redirecionamentos automáticos.
+ */
+export async function safePinnedHttpRequest(
+  input: PinnedHttpRequestInput
+): Promise<PinnedHttpResponse> {
+  const { url: parsed, resolvedAddresses } = await assertSafeOutboundUrl(input.url, {
+    dnsLookupFn: input.dnsLookupFn,
+  });
+
+  const pinned = resolvedAddresses[0]!;
+  const isHttps = parsed.protocol === "https:";
+  const timeoutMs = Math.min(Math.max(500, input.timeoutMs ?? 5000), 15_000);
+  const maxBytes = input.maxResponseBytes ?? 65_536;
+
+  return new Promise<PinnedHttpResponse>((resolve, reject) => {
+    const controller = new AbortController();
+    const timer = setTimeout(() => {
+      controller.abort();
+    }, timeoutMs);
+
+    const requestHeaders: Record<string, string> = {
+      ...(input.headers ?? {}),
+    };
+    if (input.body !== undefined && !requestHeaders["Content-Length"] && !requestHeaders["content-length"]) {
+      requestHeaders["Content-Length"] = String(Buffer.byteLength(input.body, "utf8"));
+    }
+
+    const pinnedLookup = (
+      _hostname: string,
+      options: { all?: boolean } | ((err: NodeJS.ErrnoException | null, address: string, family: number) => void),
+      callback?: (err: NodeJS.ErrnoException | null, address: unknown, family?: number) => void
+    ) => {
+      if (typeof options === "function") {
+        options(null, pinned.address, pinned.family);
+        return;
+      }
+      if (callback) {
+        if (options?.all) {
+          callback(null, [{ address: pinned.address, family: pinned.family }]);
+        } else {
+          callback(null, pinned.address, pinned.family);
+        }
+      }
+    };
+
+    const reqOptions: https.RequestOptions = {
+      protocol: parsed.protocol,
+      hostname: parsed.hostname.replace(/^\[|\]$/g, ""),
+      port: parsed.port ? Number(parsed.port) : isHttps ? 443 : 80,
+      path: `${parsed.pathname}${parsed.search}`,
+      method: input.method ?? "POST",
+      headers: requestHeaders,
+      signal: controller.signal,
+      lookup: pinnedLookup as unknown as https.RequestOptions["lookup"],
+      ...(isHttps ? { servername: parsed.hostname.replace(/^\[|\]$/g, "") } : {}),
+    };
+
+    const transport = isHttps ? https : http;
+    const req = transport.request(reqOptions, (res) => {
+      const status = res.statusCode ?? 0;
+      if (status >= 300 && status < 400) {
+        clearTimeout(timer);
+        res.destroy();
+        resolve({
+          status,
+          headers: res.headers,
+          bodyText: "",
+        });
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let total = 0;
+      let truncated = false;
+
+      res.on("data", (chunk: Buffer) => {
+        if (truncated) return;
+        const remaining = maxBytes - total;
+        if (remaining <= 0) {
+          truncated = true;
+          res.destroy();
+          return;
+        }
+        if (chunk.byteLength > remaining) {
+          chunks.push(chunk.subarray(0, remaining));
+          total += remaining;
+          truncated = true;
+          res.destroy();
+          return;
+        }
+        chunks.push(chunk);
+        total += chunk.byteLength;
+      });
+
+      const finalize = () => {
+        clearTimeout(timer);
+        resolve({
+          status,
+          headers: res.headers,
+          bodyText: Buffer.concat(chunks).toString("utf8"),
+        });
+      };
+
+      res.on("end", finalize);
+      res.on("close", () => {
+        if (truncated) finalize();
+      });
+      res.on("error", (err) => {
+        if (truncated) {
+          finalize();
+          return;
+        }
+        clearTimeout(timer);
+        reject(err);
+      });
+    });
+
+    req.on("error", (err) => {
+      clearTimeout(timer);
+      if (controller.signal.aborted) {
+        const abortErr = new Error(`Timeout após ${timeoutMs}ms`);
+        abortErr.name = "AbortError";
+        reject(abortErr);
+        return;
+      }
+      reject(err);
+    });
+
+    if (input.body !== undefined) {
+      req.write(input.body, "utf8");
+    }
+    req.end();
+  });
 }
 
 export async function readBoundedResponseText(

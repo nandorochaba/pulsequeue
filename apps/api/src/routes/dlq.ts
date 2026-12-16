@@ -1,7 +1,7 @@
 import type { ServerEnv } from "@pulsequeue/config";
 import { prisma, type Prisma } from "@pulsequeue/database";
 import type { FastifyInstance } from "fastify";
-import { assertProjectAccess, createAuthMiddleware } from "../lib/auth.js";
+import { assertProjectAccess, assertUuidParam, createAuthMiddleware } from "../lib/auth.js";
 import type { QueueManager } from "../lib/queue-manager.js";
 import { writeAuditLog } from "../services/audit.js";
 
@@ -64,18 +64,36 @@ export async function registerDlqRoutes(
         minRole: ["OWNER", "ADMIN", "MEMBER"],
       });
       if (!ctx) return;
+      if (!assertUuidParam(reply, request.params.dlqId, "dlqId")) return;
 
-      const dlqItem = await prisma.deadLetterJob.findFirst({
-        where: { id: request.params.dlqId, queue: { projectId: ctx.projectId } },
-        include: { queue: true },
-      });
+      // Reivindicação atômica com `reprocessedAt: null` elimina race conditions de reprocessamento duplo (PQ-AUD-08)
+      const claimed = await prisma.$transaction(async (tx) => {
+        const updateRes = await tx.deadLetterJob.updateMany({
+          where: {
+            id: request.params.dlqId,
+            queue: { projectId: ctx.projectId, deletedAt: null },
+            reprocessedAt: null,
+          },
+          data: { reprocessedAt: new Date() },
+        });
 
-      if (!dlqItem) {
-        return reply.status(404).send({ error: "Registro não encontrado na DLQ." });
-      }
+        if (updateRes.count === 0) {
+          const exists = await tx.deadLetterJob.findFirst({
+            where: { id: request.params.dlqId, queue: { projectId: ctx.projectId } },
+            select: { id: true, reprocessedAt: true },
+          });
+          if (exists) {
+            return { status: "already_reprocessed" as const };
+          }
+          return { status: "not_found" as const };
+        }
 
-      const newJob = await prisma.$transaction(async (tx) => {
-        const created = await tx.job.create({
+        const dlqItem = await tx.deadLetterJob.findUniqueOrThrow({
+          where: { id: request.params.dlqId },
+          include: { queue: true },
+        });
+
+        const newJob = await tx.job.create({
           data: {
             queueId: dlqItem.queueId,
             name: dlqItem.name,
@@ -87,13 +105,17 @@ export async function registerDlqRoutes(
           },
         });
 
-        await tx.deadLetterJob.update({
-          where: { id: dlqItem.id },
-          data: { reprocessedAt: new Date() },
-        });
-
-        return created;
+        return { status: "claimed" as const, dlqItem, newJob };
       });
+
+      if (claimed.status === "not_found") {
+        return reply.status(404).send({ error: "Registro não encontrado na DLQ." });
+      }
+      if (claimed.status === "already_reprocessed") {
+        return reply.status(409).send({ error: "Este item da DLQ já foi reprocessado." });
+      }
+
+      const { dlqItem, newJob } = claimed;
 
       try {
         await queueManager.enqueue({
@@ -149,37 +171,44 @@ export async function registerDlqRoutes(
       });
       if (!ctx) return;
 
-      const pending = await prisma.deadLetterJob.findMany({
-        where: { queue: { projectId: ctx.projectId }, reprocessedAt: null },
+      const candidates = await prisma.deadLetterJob.findMany({
+        where: { queue: { projectId: ctx.projectId, deletedAt: null }, reprocessedAt: null },
         include: { queue: true },
         take: 50,
       });
 
       let reprocessed = 0;
-      for (const item of pending) {
-        const job = await prisma.job.create({
-          data: {
-            queueId: item.queueId,
-            name: item.name,
-            payload: item.payload as Prisma.InputJsonValue,
-            status: "WAITING",
-            priority: 5,
-            maxAttempts: item.queue.maxAttempts,
-            correlationId: request.id,
-          },
+      for (const item of candidates) {
+        // Reivindicação atômica por item evita duplicação entre duas chamadas concorrentes de batch (PQ-AUD-08)
+        const claimedJob = await prisma.$transaction(async (tx) => {
+          const updated = await tx.deadLetterJob.updateMany({
+            where: { id: item.id, reprocessedAt: null },
+            data: { reprocessedAt: new Date() },
+          });
+          if (updated.count === 0) return null;
+          return tx.job.create({
+            data: {
+              queueId: item.queueId,
+              name: item.name,
+              payload: item.payload as Prisma.InputJsonValue,
+              status: "WAITING",
+              priority: 5,
+              maxAttempts: item.queue.maxAttempts,
+              correlationId: request.id,
+            },
+          });
         });
-        await prisma.deadLetterJob.update({
-          where: { id: item.id },
-          data: { reprocessedAt: new Date() },
-        });
+
+        if (!claimedJob) continue;
+
         try {
           await queueManager.enqueue({
             projectId: ctx.projectId,
             queueSlug: item.queue.slug,
-            jobDbId: job.id,
-            name: job.name,
+            jobDbId: claimedJob.id,
+            name: claimedJob.name,
             payload: (item.payload ?? {}) as Record<string, unknown>,
-            priority: job.priority,
+            priority: claimedJob.priority,
             delayMs: 0,
             maxAttempts: item.queue.maxAttempts,
             initialDelayMs: item.queue.initialDelayMs,
@@ -189,7 +218,7 @@ export async function registerDlqRoutes(
         } catch {
           await prisma.$transaction([
             prisma.job.update({
-              where: { id: job.id },
+              where: { id: claimedJob.id },
               data: { status: "FAILED", errorMessage: "Falha ao enfileirar no Redis durante reprocessamento em lote." },
             }),
             prisma.deadLetterJob.update({

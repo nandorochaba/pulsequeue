@@ -1,18 +1,35 @@
 FROM node:20.18-alpine AS builder
 WORKDIR /app
-COPY package.json tsconfig.base.json ./
+COPY package.json package-lock.json tsconfig.base.json ./
 COPY packages/shared/package.json packages/shared/
 COPY packages/config/package.json packages/config/
 COPY packages/database/package.json packages/database/
+COPY apps/api/package.json apps/api/
 COPY apps/worker/package.json apps/worker/
-RUN npm install --workspaces --include-workspace-root=false
+COPY apps/dashboard/package.json apps/dashboard/
+RUN npm ci
 COPY packages/ packages/
 COPY apps/worker/ apps/worker/
-RUN npm run db:generate -w @pulsequeue/database && npm run build -w @pulsequeue/shared && npm run build -w @pulsequeue/config && npm run build -w @pulsequeue/database && npm run build -w @pulsequeue/worker
+RUN npm run db:generate -w @pulsequeue/database \
+  && npm run build -w @pulsequeue/shared \
+  && npm run build -w @pulsequeue/config \
+  && npm run build -w @pulsequeue/database \
+  && npm run build -w @pulsequeue/worker \
+  && npm prune --omit=dev
 
 FROM node:20.18-alpine
 WORKDIR /app
 ENV NODE_ENV=production
-COPY --from=builder --chown=node:node /app ./
+COPY --from=builder --chown=node:node /app/package.json ./
+COPY --from=builder --chown=node:node /app/node_modules ./node_modules
+COPY --from=builder --chown=node:node /app/packages/shared/package.json ./packages/shared/
+COPY --from=builder --chown=node:node /app/packages/shared/dist ./packages/shared/dist
+COPY --from=builder --chown=node:node /app/packages/config/package.json ./packages/config/
+COPY --from=builder --chown=node:node /app/packages/config/dist ./packages/config/dist
+COPY --from=builder --chown=node:node /app/packages/database/package.json ./packages/database/
+COPY --from=builder --chown=node:node /app/packages/database/dist ./packages/database/dist
+COPY --from=builder --chown=node:node /app/packages/database/prisma ./packages/database/prisma
+COPY --from=builder --chown=node:node /app/apps/worker/package.json ./apps/worker/
+COPY --from=builder --chown=node:node /app/apps/worker/dist ./apps/worker/dist
 USER node
 CMD ["node", "apps/worker/dist/index.js"]

@@ -1,6 +1,7 @@
 import type { ServerEnv } from "@pulsequeue/config";
 import { prisma } from "@pulsequeue/database";
 import {
+  DUMMY_PASSWORD_HASH,
   forgotPasswordSchema,
   hashPassword,
   loginSchema,
@@ -90,7 +91,12 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
       });
 
       const token = signSessionToken(
-        { sub: created.user.id, email: created.user.email, name: created.user.name },
+        {
+          sub: created.user.id,
+          email: created.user.email,
+          name: created.user.name,
+          ver: created.user.tokenVersion,
+        },
         env.JWT_SECRET,
         env.SESSION_TTL_HOURS
       );
@@ -146,15 +152,24 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
         where: { email: parsed.data.email, deletedAt: null, isActive: true },
       });
 
-      if (!user || !verifyPassword(parsed.data.password, user.passwordHash)) {
-        recordLoginFailure(identityKey);
+      // Equalização de tempo (scrypt sempre executado) para mitigar enumeração por timing (PQ-AUD-07)
+      const hashToCheck = user ? user.passwordHash : DUMMY_PASSWORD_HASH;
+      const passwordValid = verifyPassword(parsed.data.password, hashToCheck);
+
+      if (!user || !passwordValid) {
+        await recordLoginFailure(identityKey);
         return reply.status(401).send({ error: "E-mail ou senha inválidos." });
       }
 
       clearLoginFailures(identityKey);
 
       const token = signSessionToken(
-        { sub: user.id, email: user.email, name: user.name },
+        {
+          sub: user.id,
+          email: user.email,
+          name: user.name,
+          ver: user.tokenVersion,
+        },
         env.JWT_SECRET,
         env.SESSION_TTL_HOURS
       );
@@ -207,9 +222,11 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
       if (env.NODE_ENV !== "test") {
         const user = await prisma.user.findFirst({
           where: { email: parsed.data.email, deletedAt: null, isActive: true },
-          select: { id: true },
+          select: { id: true, email: true },
         });
         if (user) {
+          // Token de uso único armazenado apenas em hash SHA-256 (Redis/memória);
+          // nunca persistido em tabelas de projeto ou retornado na resposta HTTP.
           await issuePasswordResetToken(user.id);
           await writeAuditLog({
             actorId: user.id,
@@ -254,9 +271,13 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
         return reply.status(400).send({ error: "Token de redefinição inválido ou expirado." });
       }
 
+      // Incrementa tokenVersion para invalidar imediatamente todas as sessões JWT anteriores (PQ-AUD-07)
       await prisma.user.update({
         where: { id: user.id },
-        data: { passwordHash: hashPassword(parsed.data.newPassword) },
+        data: {
+          passwordHash: hashPassword(parsed.data.newPassword),
+          tokenVersion: { increment: 1 },
+        },
       });
 
       clearLoginFailures(`${request.ip}:${user.email}`);
@@ -288,6 +309,7 @@ export async function registerAuthRoutes(app: FastifyInstance, env: ServerEnv): 
           name: true,
           email: true,
           memberships: {
+            where: { organization: { deletedAt: null } },
             select: {
               role: true,
               organization: {

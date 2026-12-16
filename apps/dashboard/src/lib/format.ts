@@ -58,6 +58,11 @@ export const JOB_STATUS_META: Record<string, StatusMeta> = {
     badgeClass: "bg-rose-50 text-rose-700 border-rose-200",
     dotClass: "bg-rose-500",
   },
+  CANCELLED: {
+    label: "Cancelado",
+    badgeClass: "bg-slate-100 text-slate-600 border-slate-200",
+    dotClass: "bg-slate-400",
+  },
 };
 
 export function getJobStatusMeta(status: string): StatusMeta {

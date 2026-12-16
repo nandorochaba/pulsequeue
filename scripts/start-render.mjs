@@ -17,7 +17,8 @@ function runStep(cmd, ignoreError = false) {
 
 runStep("npm run db:migrate");
 
-if (process.env.RUN_DEMO_SEED !== "false") {
+// Opt-in explícito: seed de demonstração só roda quando RUN_DEMO_SEED="true" (PQ-AUD-05)
+if (process.env.RUN_DEMO_SEED === "true") {
   runStep("npm run db:seed", true);
 }
 

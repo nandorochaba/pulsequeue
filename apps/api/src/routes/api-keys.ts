@@ -2,7 +2,7 @@ import type { ServerEnv } from "@pulsequeue/config";
 import { prisma } from "@pulsequeue/database";
 import { createApiKeySchema, generateApiKey } from "@pulsequeue/shared";
 import type { FastifyInstance } from "fastify";
-import { assertProjectAccess, createAuthMiddleware } from "../lib/auth.js";
+import { assertProjectAccess, assertUuidParam, createAuthMiddleware } from "../lib/auth.js";
 import { writeAuditLog } from "../services/audit.js";
 
 export async function registerApiKeyRoutes(app: FastifyInstance, env: ServerEnv): Promise<void> {
@@ -110,6 +110,7 @@ export async function registerApiKeyRoutes(app: FastifyInstance, env: ServerEnv)
         minRole: ["OWNER", "ADMIN"],
       });
       if (!ctx) return;
+      if (!assertUuidParam(reply, request.params.keyId, "keyId")) return;
 
       const updated = await prisma.apiKey.updateMany({
         where: { id: request.params.keyId, projectId: ctx.projectId, revokedAt: null },

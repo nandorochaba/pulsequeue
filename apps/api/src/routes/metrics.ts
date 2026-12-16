@@ -2,7 +2,16 @@ import type { ServerEnv } from "@pulsequeue/config";
 import { prisma } from "@pulsequeue/database";
 import { computeLatencyStats } from "@pulsequeue/shared";
 import type { FastifyInstance } from "fastify";
-import { assertProjectAccess, createAuthMiddleware } from "../lib/auth.js";
+import {
+  assertProjectAccess,
+  assertUuidParam,
+  createAuthMiddleware,
+  verifyActiveStreamAccess,
+} from "../lib/auth.js";
+
+const MAX_SSE_PER_IDENTITY = 3;
+const MAX_SSE_DURATION_MS = 30 * 60_000;
+const activeSseConnections = new Map<string, number>();
 
 async function buildProjectMetrics(projectId: string) {
   const [jobs, dlqCount, queues, recentActivity] = await Promise.all([
@@ -46,7 +55,7 @@ async function buildProjectMetrics(projectId: string) {
       active += 1;
     } else if (job.status === "COMPLETED") {
       completed += 1;
-    } else if (job.status === "FAILED") {
+    } else if (job.status === "FAILED" || job.status === "CANCELLED") {
       failed += 1;
     }
     if (job.attempts > 1) retries += job.attempts - 1;
@@ -60,7 +69,6 @@ async function buildProjectMetrics(projectId: string) {
   const failureRate = finished > 0 ? Number(((failed / finished) * 100).toFixed(1)) : 0;
   const latency = computeLatencyStats(durations);
 
-  // Agrupa série temporal das últimas 24h em blocos de 4h
   const buckets = new Map<string, { label: string; completed: number; failed: number; received: number }>();
   for (let h = 0; h < 24; h += 4) {
     const label = `${String(h).padStart(2, "0")}:00`;
@@ -73,7 +81,7 @@ async function buildProjectMetrics(projectId: string) {
     if (b) {
       b.received += 1;
       if (job.status === "COMPLETED") b.completed += 1;
-      if (job.status === "FAILED") b.failed += 1;
+      if (job.status === "FAILED" || job.status === "CANCELLED") b.failed += 1;
     }
   }
 
@@ -82,7 +90,7 @@ async function buildProjectMetrics(projectId: string) {
     const qWait = qJobs.filter((j) => j.status === "WAITING" || j.status === "WAITING_RETRY").length;
     const qAct = qJobs.filter((j) => j.status === "ACTIVE").length;
     const qComp = qJobs.filter((j) => j.status === "COMPLETED").length;
-    const qFail = qJobs.filter((j) => j.status === "FAILED").length;
+    const qFail = qJobs.filter((j) => j.status === "FAILED" || j.status === "CANCELLED").length;
     const qFin = qComp + qFail;
     const qRate = qFin > 0 ? Number(((qComp / qFin) * 100).toFixed(1)) : 100;
     return {
@@ -157,6 +165,9 @@ export async function registerMetricsAndLogsRoutes(
       });
       if (!ctx) return;
 
+      if (request.query.jobId && !assertUuidParam(reply, request.query.jobId, "jobId")) return;
+      if (request.query.queueId && !assertUuidParam(reply, request.query.queueId, "queueId")) return;
+
       const fromDate = request.query.from ? new Date(request.query.from) : undefined;
       const toDate = request.query.to ? new Date(request.query.to) : undefined;
 
@@ -198,6 +209,16 @@ export async function registerMetricsAndLogsRoutes(
       });
       if (!ctx) return;
 
+      const auth = request.auth!;
+      const identityKey = auth.kind === "user" ? `u:${auth.userId}` : `k:${auth.apiKeyId}`;
+      const currentCount = activeSseConnections.get(identityKey) ?? 0;
+      if (currentCount >= MAX_SSE_PER_IDENTITY) {
+        return reply.status(429).send({
+          error: "Limite de conexões SSE simultâneas atingido para esta credencial.",
+        });
+      }
+      activeSseConnections.set(identityKey, currentCount + 1);
+
       const allowedOrigins = env.CORS_ORIGIN.split(",").map((item) => item.trim());
       const reqOrigin = request.headers.origin;
       const sseHeaders: Record<string, string> = {
@@ -214,21 +235,59 @@ export async function registerMetricsAndLogsRoutes(
       reply.hijack();
       reply.raw.writeHead(200, sseHeaders);
 
+      let closed = false;
+      const startedAt = Date.now();
+      let timer: ReturnType<typeof setInterval> | null = null;
+
+      const cleanup = () => {
+        if (closed) return;
+        closed = true;
+        if (timer) {
+          clearInterval(timer);
+          timer = null;
+        }
+        const remaining = (activeSseConnections.get(identityKey) ?? 1) - 1;
+        if (remaining <= 0) activeSseConnections.delete(identityKey);
+        else activeSseConnections.set(identityKey, remaining);
+      };
+
       const sendSnapshot = async () => {
+        if (closed) return;
+
+        // Revalida sessão, revogação, permissão e tempo máximo da conexão (PQ-AUD-06)
+        if (Date.now() - startedAt >= MAX_SSE_DURATION_MS) {
+          reply.raw.write(`event: close\ndata: {"reason":"max_duration_reached"}\n\n`);
+          cleanup();
+          reply.raw.end();
+          return;
+        }
+
+        const stillAuthorized = await verifyActiveStreamAccess(auth, ctx.projectId, env).catch(() => false);
+        if (!stillAuthorized) {
+          reply.raw.write(`event: unauthorized\ndata: {"reason":"session_revoked_or_expired"}\n\n`);
+          cleanup();
+          reply.raw.end();
+          return;
+        }
+
         try {
           const snapshot = await buildProjectMetrics(ctx.projectId);
-          reply.raw.write(`event: metrics\ndata: ${JSON.stringify(snapshot)}\n\n`);
+          if (!closed) {
+            reply.raw.write(`event: metrics\ndata: ${JSON.stringify(snapshot)}\n\n`);
+          }
         } catch {
-          reply.raw.write(`event: error\ndata: {"message":"erro ao coletar métricas"}\n\n`);
+          if (!closed) {
+            reply.raw.write(`event: error\ndata: {"message":"erro ao coletar métricas"}\n\n`);
+          }
         }
       };
 
       await sendSnapshot();
-      const timer = setInterval(() => void sendSnapshot(), 5000);
+      if (!closed) {
+        timer = setInterval(() => void sendSnapshot(), 5000);
+      }
 
-      request.raw.on("close", () => {
-        clearInterval(timer);
-      });
+      request.raw.on("close", cleanup);
 
       return reply;
     }

@@ -40,9 +40,8 @@ jobs:
       - name: Executar testes unitários, API e regressão de segurança
         run: npm test
 
-      - name: Auditoria de dependências (npm audit)
-        run: npm audit --audit-level=high
-        continue-on-error: true
+      - name: Auditoria bloqueante de dependências de produção (npm audit >= high)
+        run: npm audit --omit=dev --audit-level=high
 
       - name: Detecção de segredos com Gitleaks
         uses: gitleaks/gitleaks-action@v2

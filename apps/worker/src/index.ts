@@ -1,21 +1,25 @@
-import { loadServerEnv } from "@pulsequeue/config";
+import { loadServerEnv, resolveWebhookEncryptionKey } from "@pulsequeue/config";
 import { prisma } from "@pulsequeue/database";
 import { createLogger } from "@pulsequeue/shared";
 import { Worker } from "bullmq";
 import { Redis } from "ioredis";
-import { createDefaultProcessorDeps, processQueueJob } from "./processor.js";
+import { createDefaultProcessorDeps, processQueueJob, type ProcessorMode } from "./processor.js";
 
 const logger = createLogger("worker");
 
-const INTERNAL_QUEUE_SLUGS = [
-  "webhook-deliveries",
-  "email-notifications",
-  "whatsapp-messages",
-  "notification-http",
+const INTERNAL_QUEUES: Array<{ slug: string; mode: ProcessorMode }> = [
+  { slug: "webhook-deliveries", mode: "webhook" },
+  { slug: "email-notifications", mode: "notification" },
+  { slug: "whatsapp-messages", mode: "notification" },
+  { slug: "notification-http", mode: "notification" },
 ];
 
-function buildQueueKey(projectId: string, queueSlug: string): string {
-  return `pq_${projectId.slice(0, 8)}_${queueSlug}`;
+export function buildUserQueueKey(projectId: string, queueSlug: string): string {
+  return `pq_user_${projectId}_${queueSlug}`;
+}
+
+export function buildInternalQueueKey(projectId: string, internalSlug: string): string {
+  return `pq_sys_${projectId}_${internalSlug}`;
 }
 
 async function startWorker() {
@@ -27,15 +31,15 @@ async function startWorker() {
     maxRetriesPerRequest: null,
   });
 
-  const deps = createDefaultProcessorDeps(env.JWT_SECRET);
+  const deps = createDefaultProcessorDeps(env.JWT_SECRET, resolveWebhookEncryptionKey(env));
   const activeWorkers = new Map<string, Worker>();
 
-  const ensureWorker = (queueKey: string, concurrency: number) => {
+  const ensureWorker = (queueKey: string, concurrency: number, mode: ProcessorMode) => {
     if (activeWorkers.has(queueKey)) return;
 
     const worker = new Worker(
       queueKey,
-      async (job) => processQueueJob(job, deps),
+      async (job) => processQueueJob(job, deps, mode),
       {
         connection,
         concurrency: Math.max(1, concurrency),
@@ -45,20 +49,20 @@ async function startWorker() {
     worker.on("completed", (job) => {
       logger.info("Job concluído", {
         jobId: String(job.id ?? ""),
-        meta: { queueKey, name: job.name },
+        meta: { queueKey, mode, name: job.name },
       });
     });
 
     worker.on("failed", (job, err) => {
       logger.error("Job falhou na tentativa", {
         jobId: String(job?.id ?? ""),
-        meta: { queueKey, name: job?.name, error: err.message },
+        meta: { queueKey, mode, name: job?.name, error: err.message },
       });
     });
 
     activeWorkers.set(queueKey, worker);
     logger.info("Consumidor registrado para fila", {
-      meta: { queueKey, concurrency },
+      meta: { queueKey, mode, concurrency },
     });
   };
 
@@ -66,22 +70,37 @@ async function startWorker() {
     try {
       const [queues, projects] = await Promise.all([
         prisma.queue.findMany({
-          where: { deletedAt: null, status: "ACTIVE" },
+          where: { deletedAt: null, status: "ACTIVE", project: { deletedAt: null } },
           select: { projectId: true, slug: true, concurrency: true },
         }),
         prisma.project.findMany({
-          where: { deletedAt: null },
+          where: { deletedAt: null, organization: { deletedAt: null } },
           select: { id: true },
         }),
       ]);
 
+      const expectedKeys = new Set<string>();
+
       for (const q of queues) {
-        ensureWorker(buildQueueKey(q.projectId, q.slug), q.concurrency || env.WORKER_CONCURRENCY);
+        const key = buildUserQueueKey(q.projectId, q.slug);
+        expectedKeys.add(key);
+        ensureWorker(key, q.concurrency || env.WORKER_CONCURRENCY, "standard");
       }
 
       for (const p of projects) {
-        for (const slug of INTERNAL_QUEUE_SLUGS) {
-          ensureWorker(buildQueueKey(p.id, slug), env.WORKER_CONCURRENCY);
+        for (const internal of INTERNAL_QUEUES) {
+          const key = buildInternalQueueKey(p.id, internal.slug);
+          expectedKeys.add(key);
+          ensureWorker(key, env.WORKER_CONCURRENCY, internal.mode);
+        }
+      }
+
+      // Encerra e remove workers órfãos de filas pausadas/removidas ou projetos excluídos (PQ-AUD-03)
+      for (const [key, worker] of activeWorkers.entries()) {
+        if (!expectedKeys.has(key)) {
+          activeWorkers.delete(key);
+          await worker.close().catch(() => {});
+          logger.info("Consumidor órfão encerrado", { meta: { queueKey: key } });
         }
       }
     } catch (error) {

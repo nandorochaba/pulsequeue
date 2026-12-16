@@ -1,4 +1,4 @@
-import { createCipheriv, createHash, randomBytes, randomUUID, scryptSync } from "node:crypto";
+import { createCipheriv, createHash, hkdfSync, randomBytes, randomUUID, scryptSync } from "node:crypto";
 import { PrismaClient } from "@prisma/client";
 
 const prisma = new PrismaClient();
@@ -22,19 +22,30 @@ function encryptSecret(plaintext: string, masterKey: string): string {
   return `${iv.toString("hex")}:${tag.toString("hex")}:${encrypted.toString("hex")}`;
 }
 
+function resolveWebhookEncKey(jwtSecret: string): string {
+  const dedicated = process.env.WEBHOOK_ENCRYPTION_KEY;
+  if (dedicated && dedicated.length >= 32) return dedicated;
+  return Buffer.from(
+    hkdfSync("sha256", jwtSecret, "pulsequeue-kdf-v1", "webhook-secret-encryption", 32)
+  ).toString("hex");
+}
+
 async function seed() {
   const jwtSecret =
     process.env.JWT_SECRET ?? "pulsequeue-dev-secret-change-in-production-32chars";
+  const webhookEncKey = resolveWebhookEncKey(jwtSecret);
+  const demoEmail = (process.env.DEMO_ADMIN_EMAIL ?? "admin@exemplo.com.br").trim().toLowerCase();
+  const demoPassword = process.env.DEMO_ADMIN_PASSWORD ?? "PulseQueue@2026";
 
-  console.log("Iniciando seed de demonstração do PulseQueue...");
+  console.log("Iniciando seed de demonstração (portfólio) do PulseQueue...");
 
   const user = await prisma.user.upsert({
-    where: { email: "admin@exemplo.com.br" },
+    where: { email: demoEmail },
     update: {},
     create: {
       name: "Nando Rocha",
-      email: "admin@exemplo.com.br",
-      passwordHash: hashPassword("PulseQueue@2026"),
+      email: demoEmail,
+      passwordHash: hashPassword(demoPassword),
     },
   });
 
@@ -315,7 +326,7 @@ async function seed() {
         description: "Endpoint principal de eventos de pagamento e pedidos",
         events: ["payment.confirmed", "order.created", "job.failed"],
         secretHash: sha256Hex(rawSecret),
-        secretEnc: encryptSecret(rawSecret, jwtSecret),
+        secretEnc: encryptSecret(rawSecret, webhookEncKey),
         timeoutMs: 5000,
       },
     });
@@ -394,7 +405,7 @@ async function seed() {
     });
   }
 
-  console.log("Seed concluído com sucesso! Usuário demo: admin@exemplo.com.br / PulseQueue@2026");
+  console.log(`Seed de demonstração concluído com sucesso para ${demoEmail}.`);
 }
 
 seed()
