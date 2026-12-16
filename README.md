@@ -183,7 +183,8 @@ RUN_INTEGRATION_TESTS=true npm test
 
 ## Documentação técnica e segurança
 
-- [Arquitetura e separação Redis/PostgreSQL](docs/architecture.md)
+- [Arquitetura e separação Redis/PostgreSQL (Markdown)](docs/architecture.md)
+- [Guia Visual de Arquitetura — PDF (`v1.1.0`)](docs/PulseQueue-Arquitetura-v1.1.0.pdf)
 - [Autenticação, API Keys e segurança](docs/api-and-auth.md)
 - [Motor de filas, retry exponencial, DLQ e idempotência](docs/queues-retry-dlq.md)
 - [Webhooks e assinatura HMAC-SHA256](docs/webhooks-hmac.md)
