@@ -11,15 +11,28 @@ Plataforma SaaS de gerenciamento de filas, processamento assíncrono, Dead Lette
 > **Demo online (Dashboard)**: [pulsequeue-sigma.vercel.app](https://pulsequeue-sigma.vercel.app)  
 > O frontend SPA está publicado na Vercel; a stack completa (PostgreSQL, Redis, API Fastify e Worker BullMQ) pode ser executada localmente via Docker Compose ou provisionada na nuvem com [`render.yaml`](render.yaml).
 
-![PulseQueue — Visão Geral do Dashboard](docs/assets/dashboard-overview.webp)
+![PulseQueue — Visão Geral do Dashboard em produção](docs/screenshots/01-visao-geral.png)
 
 ## Apresentação do Sistema
 
 O **PulseQueue** foi projetado para cenários reais de mensageria e automação de backend. Ele combina **BullMQ + Redis** para processamento assíncrono de alta vazão com **PostgreSQL + Prisma ORM** para persistência transacional, auditoria, idempotência e histórico completo, expostos por uma **API REST Fastify** e um **Dashboard React** com atualizações em tempo real via **Server-Sent Events (SSE)**.
 
-### Módulos da Interface (Filas, Jobs, Detalhes do Job, Webhooks e DLQ)
+### Capturas reais da aplicação em produção
 
-![PulseQueue — Módulos Operacionais](docs/assets/dashboard-modules.webp)
+#### Gestão de Filas
+![PulseQueue — Gestão de Filas](docs/screenshots/02-filas.png)
+
+#### Webhooks (HMAC-SHA256) e Histórico de Entregas
+![PulseQueue — Webhooks e Histórico de Entregas](docs/screenshots/03-webhooks.png)
+
+#### Dead Letter Queue (DLQ)
+![PulseQueue — Dead Letter Queue](docs/screenshots/04-dead-letter-queue.png)
+
+#### Métricas Operacionais (Latência p50/p95/p99 e Volume por Fila)
+![PulseQueue — Métricas Operacionais](docs/screenshots/05-metricas.png)
+
+#### Logs Estruturados e Auditoria
+![PulseQueue — Logs Estruturados](docs/screenshots/06-logs.png)
 
 ## Arquitetura
 
@@ -40,7 +53,7 @@ flowchart LR
 - **Separação de responsabilidades (Redis vs. PostgreSQL)**: o Redis/BullMQ atua como broker de baixa latência para agendamento, concorrência e retry, enquanto o PostgreSQL é a fonte da verdade para histórico, auditoria e estado persistente dos jobs.
 - **Idempotência resistente a corrida**: requisições concorrentes com a mesma chave são arbitradas no PostgreSQL por meio da restrição `UNIQUE (project_id, scope, key)` dentro de transação, evitando execução duplicada.
 - **Webhooks seguros contra replay e SSRF**: entregas assinadas com HMAC-SHA256 + timestamp (`timingSafeEqual`), validação DNS prévia contra IPs privados/loopback/metadata em nuvem, bloqueio de redirecionamentos (`redirect: "manual"`) e leitura limitada de resposta.
-- **Hardening auditado e testado**: 9 vulnerabilidades classificadas em CVSS 4.0 identificadas e corrigidas em código (isolamento multi-tenant, proteção contra prototype pollution, lockout anti-força-bruta, redação de segredos em logs, containers non-root e rede interna no Docker), cobertas por **49 testes automatizados** (incluindo 27 de regressão de segurança) e pipeline CI com Gitleaks.
+- **Hardening auditado e testado**: 9 vulnerabilidades auditadas e corrigidas em código (isolamento multi-tenant, proteção contra SSRF/DNS rebinding e prototype pollution, lockout anti-força-bruta, redação de segredos em logs, containers non-root e rede interna no Docker), cobertas por **58 testes automatizados** (incluindo 36 de regressão de segurança) e pipeline CI com Gitleaks e `npm audit`.
 
 ## Exemplo rápido via API
 
@@ -74,7 +87,7 @@ curl -X POST http://localhost:3333/api/v1/projects/<PROJECT_ID>/jobs \
 
 ## Stack tecnológica
 
-- **Backend**: Node.js, TypeScript (`strict`), Fastify, Zod, OpenAPI/Swagger, BullMQ, ioredis
+- **Backend**: Node.js, TypeScript (`strict`), Fastify v5, Zod v4, OpenAPI/Swagger, BullMQ v6, ioredis
 - **Banco de dados**: PostgreSQL 16, Prisma ORM, migrations versionadas
 - **Frontend**: React 18, TypeScript, Vite, Tailwind CSS, Lucide React, TanStack Query, Recharts
 - **Infraestrutura e segurança**: Docker, Docker Compose (non-root + rede interna), Nginx com CSP, Vitest, GitHub Actions
@@ -94,7 +107,7 @@ pulsequeue/
 ├── infrastructure/
 │   └── docker/       # Dockerfiles multi-stage non-root e Nginx CSP
 ├── docs/
-│   ├── assets/       # Capturas da interface otimizadas em WebP
+│   ├── screenshots/  # Capturas reais da aplicação em produção (PNG)
 │   └── security/     # Auditoria AppSec, Threat Model, Vulnerabilidades e Checklist
 ├── tests/            # Suítes de regressão de segurança e integração PostgreSQL + Redis
 ├── docker-compose.yml
@@ -172,6 +185,7 @@ RUN_INTEGRATION_TESTS=true npm test
 - [Motor de filas, retry exponencial, DLQ e idempotência](docs/queues-retry-dlq.md)
 - [Webhooks e assinatura HMAC-SHA256](docs/webhooks-hmac.md)
 - [Auditoria de Segurança (AppSec & Hardening)](docs/security/SECURITY_AUDIT.md)
+- [Histórico de Versões (CHANGELOG)](CHANGELOG.md)
 - [Política de Segurança](SECURITY.md)
 
 ## Licença e Autor
